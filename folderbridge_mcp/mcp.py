@@ -16,6 +16,11 @@ from .concurrency import (
     BoundedExecutorLane,
 )
 from .flight_recorder import FlightRecorder
+from .stdio_egress import (
+    STDIO_DRAIN_TIMEOUT_SECONDS,
+    StdioEgressUnavailable,
+    StdioResponseWriter,
+)
 from .tools import ToolRuntime
 from .transport_limits import MAX_MCP_MESSAGE_BYTES, MAX_MCP_MESSAGE_MIB
 
@@ -196,17 +201,31 @@ class McpServer:
             return self.runtime.call(name, arguments)
         raise RpcFailure(-32601, f"Unknown method: {method}")
 
+    def _create_scheduler(self) -> McpRequestScheduler:
+        return McpRequestScheduler(self.dispatch)
+
     def serve(self, source: BinaryIO | None = None, destination: BinaryIO | None = None) -> None:
         source = source or sys.stdin.buffer
         destination = destination or sys.stdout.buffer
-        scheduler = McpRequestScheduler(self.dispatch)
+        writer = StdioResponseWriter(
+            destination,
+            on_fault=lambda fields: self._record("mcp.egress_failed", severity="error", **fields),
+        )
+        scheduler = self._create_scheduler()
         try:
             while True:
+                if writer.failed:
+                    break
                 try:
                     line = source.readline(MAX_MESSAGE_BYTES + 1)
                 except Exception as exc:
                     self._record("mcp.read_error", severity="error", text=str(exc), exception_type=type(exc).__name__)
                     raise
+                # A blocked OS read cannot safely be interrupted by closing a
+                # buffered stream from the writer thread. Observe its fault at
+                # the next reader boundary before admitting another request.
+                if writer.failed:
+                    break
                 if not line:
                     self._record("mcp.eof")
                     break
@@ -225,7 +244,7 @@ class McpServer:
                     # retire/close the logical request while the server is still
                     # blocked draining bytes that it has already decided to reject.
                     self._write(
-                        destination,
+                        writer,
                         _rpc_error(observation.get("request_id"), -32700, f"Message exceeds {MAX_MCP_MESSAGE_MIB} MiB"),
                         observation=observation,
                     )
@@ -246,7 +265,7 @@ class McpServer:
                     request = json.loads(line, parse_constant=_reject_json_constant)
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                     self._record("mcp.parse_error", severity="warning", text=str(exc), request_bytes=len(line))
-                    self._write(destination, _rpc_error(None, -32700, "Parse error"))
+                    self._write(writer, _rpc_error(None, -32700, "Parse error"))
                     continue
                 lane_name = _request_lane(request)
                 observation = _request_observation(request)
@@ -256,7 +275,7 @@ class McpServer:
                     request,
                     lambda request=request, enqueued_at=enqueued_at, lane_name=lane_name, observation=observation: self._dispatch_and_write(
                         request,
-                        destination,
+                        writer,
                         enqueued_at=enqueued_at,
                         lane_name=lane_name,
                         observation=observation,
@@ -264,7 +283,11 @@ class McpServer:
                 ):
                     self._record("mcp.busy", severity="warning", lane=lane_name, **observation)
                     if isinstance(request, dict) and "id" in request:
-                        self._write(destination, _rpc_error(request.get("id"), SERVER_BUSY_CODE, "Server busy"), observation=observation)
+                        self._write(writer, _rpc_error(request.get("id"), SERVER_BUSY_CODE, "Server busy"), observation=observation)
+        except StdioEgressUnavailable:
+            # The writer already recorded the terminal fault. No replay is
+            # safe: accepted mutations may have completed without a reply.
+            pass
         finally:
             self._record("mcp.shutdown_begin")
             try:
@@ -273,6 +296,8 @@ class McpServer:
                     begin_shutdown()
             finally:
                 scheduler.close()
+                drained = writer.close(timeout_seconds=STDIO_DRAIN_TIMEOUT_SECONDS)
+                self._record("mcp.egress_closed", drained=drained, **writer.completion_diagnostics)
                 close_runtime = getattr(self.runtime, "close", None)
                 if callable(close_runtime):
                     close_runtime()
@@ -281,12 +306,15 @@ class McpServer:
     def _dispatch_and_write(
         self,
         request: Any,
-        destination: BinaryIO,
+        destination: BinaryIO | StdioResponseWriter,
         *,
         enqueued_at: float,
         lane_name: str,
         observation: dict[str, Any],
     ) -> None:
+        if isinstance(destination, StdioResponseWriter) and destination.failed:
+            self._record("mcp.dispatch_skipped", severity="warning", reason="egress_failed", lane=lane_name, **observation)
+            return
         dispatch_started = time.monotonic()
         try:
             response = self.dispatch(request)
@@ -301,45 +329,76 @@ class McpServer:
             )
             request_id = request.get("id") if isinstance(request, dict) else None
             response = _rpc_error(request_id, -32603, "Internal error")
-        response_bytes = 0
-        if response is not None:
-            response_bytes = self._write(destination, response, observation=observation)
+        dispatch_finished = time.monotonic()
         rpc_error_code = None
         if isinstance(response, dict) and isinstance(response.get("error"), dict):
             rpc_error_code = response["error"].get("code")
-        self._record(
-            "mcp.complete",
-            lane=lane_name,
-            duration_ms=round((time.monotonic() - enqueued_at) * 1000, 3),
-            dispatch_ms=round((time.monotonic() - dispatch_started) * 1000, 3),
-            response_bytes=response_bytes,
-            rpc_error_code=rpc_error_code,
-            **observation,
-        )
+
+        def completed(fields: dict[str, Any]) -> None:
+            # Keep completion evidence after the actual write. Execution time
+            # no longer includes egress queueing or the OS pipe write.
+            fields = dict(fields)
+            completed_at = fields.pop("write_completed_monotonic", time.monotonic())
+            self._record(
+                "mcp.complete",
+                lane=lane_name,
+                duration_ms=round((completed_at - enqueued_at) * 1000, 3),
+                queue_ms=round((dispatch_started - enqueued_at) * 1000, 3),
+                dispatch_ms=round((dispatch_finished - dispatch_started) * 1000, 3),
+                rpc_error_code=rpc_error_code,
+                **fields,
+                **observation,
+            )
+
+        if response is None:
+            completed({"response_bytes": 0, "serialize_ms": 0, "write_queue_ms": 0, "write_ms": 0})
+        else:
+            self._write(destination, response, observation=observation, on_written=completed)
 
     def _write(
         self,
-        destination: BinaryIO,
+        destination: BinaryIO | StdioResponseWriter,
         response: dict[str, Any],
         *,
         observation: dict[str, Any] | None = None,
+        on_written: Callable[[dict[str, Any]], None] | None = None,
     ) -> int:
+        serialize_started = time.monotonic()
         encoded = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-        try:
-            with self._write_lock:
-                destination.write(encoded)
-                destination.flush()
-        except Exception as exc:
-            fields = dict(observation or {})
-            fields.setdefault("request_id", response.get("id"))
+        serialize_ms = round((time.monotonic() - serialize_started) * 1000, 3)
+        response_bytes = len(encoded)
+        failure_fields = dict(observation or {})
+        failure_fields.setdefault("request_id", response.get("id"))
+
+        def completed(timings: dict[str, float]) -> None:
+            if on_written is not None:
+                on_written({"response_bytes": response_bytes, "serialize_ms": serialize_ms, **timings})
+
+        def write_failed(exc: Exception) -> None:
             self._record(
                 "mcp.write_error",
                 severity="error",
                 text=str(exc),
                 exception_type=type(exc).__name__,
-                response_bytes=len(encoded),
-                **fields,
+                response_bytes=response_bytes,
+                **failure_fields,
             )
+
+        try:
+            if isinstance(destination, StdioResponseWriter):
+                destination.submit(encoded, on_written=completed, on_write_error=write_failed)
+                return len(encoded)
+            write_queued = time.monotonic()
+            with self._write_lock:
+                write_started = time.monotonic()
+                destination.write(encoded)
+                destination.flush()
+            completed({
+                "write_queue_ms": round((write_started - write_queued) * 1000, 3),
+                "write_ms": round((time.monotonic() - write_started) * 1000, 3),
+            })
+        except Exception as exc:
+            write_failed(exc)
             raise
         return len(encoded)
 

@@ -399,8 +399,12 @@ class ExtensionRegistry:
         workspace: Path | None = None,
         *,
         include_action_schemas: bool = True,
+        snapshot: tuple[dict[str, ExtensionRecord], list[dict[str, str]]] | None = None,
     ) -> dict[str, Any]:
-        records, errors = self.scan()
+        # A caller rendering several workspaces may reuse one request-local
+        # discovery result. This is display metadata only: prepare_action() and
+        # execution authorization still inspect fresh source/trust state.
+        records, errors = self.scan() if snapshot is None else snapshot
         rendered: list[dict[str, Any]] = []
         for extension_id in sorted(records):
             record = records[extension_id]
@@ -1480,7 +1484,6 @@ def _start_worker_process(record: ExtensionRecord, request: bytes, env: dict[str
         # to the mutable source directory or keep it locked on Windows.
         "cwd": tempfile.gettempdir(),
         "env": env,
-        "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "shell": False,
@@ -1488,34 +1491,26 @@ def _start_worker_process(record: ExtensionRecord, request: bytes, env: dict[str
     }
     kwargs.update(owned_process_group_kwargs())
     try:
-        process = subprocess.Popen(_worker_argv(record), **kwargs)
+        # The request is already bounded by MAX_WORKER_REQUEST_BYTES. Stage it
+        # privately before spawn and pass the open file as stdin. A child that
+        # starts slowly or never reads must not block a parent pipe write while
+        # the runtime holds its startup/shutdown admission lock.
+        # TemporaryFile uses private OS temporary storage and automatic removal;
+        # no payload or
+        # secret is placed in argv or an application/workspace-visible file.
+        with tempfile.TemporaryFile(mode="w+b") as worker_input:
+            worker_input.write(request)
+            worker_input.seek(0)
+            process = subprocess.Popen(_worker_argv(record), stdin=worker_input, **kwargs)
+        # Popen duplicates/inherits the input handle for the child. Closing our
+        # copy here leaves worker_main's existing read-to-EOF JSON ABI intact.
     except OSError as exc:
-        raise ToolError("EXTENSION_START_FAILED", f"Could not start extension worker: {exc}") from exc
-    assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+        raise ToolError("EXTENSION_START_FAILED", f"Could not prepare or start extension worker: {exc}") from exc
+    assert process.stdout is not None and process.stderr is not None
     stdout = _BoundedCapture(process.stdout, MAX_WORKER_RESPONSE_BYTES)
     stderr = _BoundedCapture(process.stderr, MAX_WORKER_LOG_BYTES)
     stdout.start()
     stderr.start()
-    try:
-        process.stdin.write(request)
-        process.stdin.close()
-    except OSError as exc:
-        error = ToolError("EXTENSION_PROTOCOL_ERROR", f"Could not send request to extension worker: {exc}")
-        terminate_owned_process_tree(process)
-        try:
-            process.stdin.close()
-        except OSError:
-            pass
-        if not _wait_for_process_exit(process, MAX_EXTENSION_JOB_SHUTDOWN_SECONDS):
-            # The caller must retain ownership of the still-live worker and any
-            # workspace mutation lease; never hide this process behind a plain
-            # protocol error.
-            raise _WorkerLaunchTerminationPending(process, stdout, stderr, error) from exc
-        try:
-            _close_worker_streams(process, stdout, stderr)
-        except Exception:
-            pass
-        raise error from exc
     return process, stdout, stderr
 
 
@@ -2559,28 +2554,37 @@ class ExtensionJobManager:
             job.pending_terminal_status = terminal_status
             job.pending_terminal_error = terminal_error
             job.reconcile_in_progress = False
-            start_reaper = not job.pending_reaper_started
-            if start_reaper:
-                job.pending_reaper_started = True
-        if start_reaper:
-            monitor = threading.Thread(
-                target=self._monitor_pending_job,
-                args=(job,),
-                name=f"folderbridge-extension-pending-{job.job_id[:8]}",
-                daemon=True,
-            )
-            try:
-                monitor.start()
-            except Exception:
-                with self._lock:
-                    job.pending_reaper_started = False
+        self._ensure_pending_reaper(job)
+
+    def _ensure_pending_reaper(self, job: _ExtensionJob) -> None:
+        # Status/cancel may restart a failed reaper, but must never perform
+        # stream joins, pipe close, or mutation-lease callbacks themselves.
+        with self._lock:
+            if (job.status != "termination_pending" or
+                    job.pending_reaper_started or job.reconcile_in_progress):
+                return
+            job.pending_reaper_started = True
+        monitor = threading.Thread(
+            target=self._monitor_pending_job,
+            args=(job,),
+            name=f"folderbridge-extension-pending-{job.job_id[:8]}",
+            daemon=True,
+        )
+        try:
+            monitor.start()
+        except Exception:
+            with self._lock:
+                job.pending_reaper_started = False
 
     def _monitor_pending_job(self, job: _ExtensionJob) -> None:
         try:
             job.process.wait()
+            self._reconcile_pending(job)
         except Exception:
             return
-        self._reconcile_pending(job)
+        finally:
+            with self._lock:
+                job.pending_reaper_started = False
 
     def _reconcile_pending(self, job: _ExtensionJob) -> bool:
         """Publish a pending terminal state only after the worker is confirmed dead."""
@@ -2822,7 +2826,7 @@ class ExtensionJobManager:
 
     def status(self, job_id: str, *, workspace: Workspace | None) -> dict[str, Any]:
         job = self._get(job_id, workspace=workspace)
-        self._reconcile_pending(job)
+        self._ensure_pending_reaper(job)
         with self._lock:
             payload: dict[str, Any] = {
                 "job_id": job.job_id,
@@ -2846,7 +2850,7 @@ class ExtensionJobManager:
 
     def cancel(self, job_id: str, *, workspace: Workspace | None) -> dict[str, Any]:
         job = self._get(job_id, workspace=workspace)
-        self._reconcile_pending(job)
+        self._ensure_pending_reaper(job)
         with self._lock:
             if job.status not in ACTIVE_EXTENSION_JOB_STATUSES:
                 return {"job_id": job.job_id, "status": job.status, "already_finished": True}

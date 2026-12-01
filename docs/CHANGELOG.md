@@ -2,6 +2,15 @@
 
 All notable changes to FolderBridge MCP are documented here.
 
+## 0.9.0 — 2026-12-01
+
+- Reorganize the Windows launcher into four responsive pages with fixed connection status and main actions, compact initial size, DPI-aware layout, and independent content scrolling. Preserve bilingual controls, workspace permissions and extension management.
+- Move display-only extension/Skill scanning and connection-health discovery off the Tk thread; coalesce geometry events and batch log updates. Revalidate exact plugin approval before execution.
+- Separate stdio dispatch from bounded response delivery, isolate completion telemetry, reuse one extension scan per `server_info`, and move slow task cancellation and extension cleanup off control requests. Preserve mutation leases until confirmed exit.
+- Add the **experimental** opt-in shared Host, `attach` relay, and optional OAuth Gateway. Existing OpenAI Tunnel/stdio remains the default. Real Funnel/OAuth/Gemini dual-client acceptance and GUI-managed shared-host lifecycle are not complete.
+- Preserve the extension ABI and user approval state; distribute the existing 16 public extension ZIPs. Local builds use versioned candidate folders; the GitHub Release workflow explicitly uses its established publication root.
+- See [experimental dual-ingress guide](dual-ingress.md). Local diagnostics, private plugin tests and screenshots are excluded from public source.
+
 ## 0.8.45 candidate — 2026-10-22 (Git Publisher unbundling; not yet deployed)
 
 - **One-time FolderBridge core separation:** remove `git-publisher` from the

@@ -38,6 +38,18 @@ Thumbs.db
 /FOLDERBRIDGE-0.8.40-*.md
 /FOLDERBRIDGE-LIFECYCLE-RESILIENCE-CLOSURE-20260926.md
 /tests/test_local_qwen3_tts_extension.py
+/tests/test_a_ppt_structure_auditor.py
+/FolderBridge-*.exe
+/FolderBridge-*.exe.sha256
+/Plugins/extension-snapshots/
+/Plugins/extensions/remotion-toolkit/STATIC-AUDIT-*.json
+/Plugins/extensions/remotion-toolkit/tests/ran-through-fb-root-suite-*.py
+/Upload/
+/docs/folderbridge-dual-ingress-upgrade-20261129.md
+/docs/folderbridge-dual-ingress-verification-20261129.json
+/docs/folderbridge-ui-responsiveness-20261130.md
+/docs/folderbridge-v0.8.47-build-20261130.*
+/docs/ui-live-*.png
 
 # Local-only handoffs, diagnostics, acceptance evidence, and smoke artifacts.
 # These may contain machine-specific paths or transient runtime identifiers and

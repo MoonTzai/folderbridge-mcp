@@ -18,17 +18,21 @@ class Gui042RegressionTests(unittest.TestCase):
         self.assertIn("self._page_window_id = self.page_canvas.create_window", self.gui)
         self.assertIn('self.page_canvas.bind("<Configure>", self._resize_page_canvas', self.gui)
         self.assertIn("def _resize_page_canvas", self.gui)
-        self.assertIn('self.page_canvas.configure(scrollregion=self.page_canvas.bbox("all"))', self.gui)
+        self.assertIn("self._schedule_page_scrollbar_update()", self.gui)
+        self.assertIn('region = self.page_canvas.bbox("all")', self.gui)
+        self.assertIn("self.page_canvas.configure(scrollregion=region)", self.gui)
 
-    def test_launcher_grows_to_requested_content_before_falling_back_to_scroll(self) -> None:
-        self.assertIn("self.root.after_idle(self._fit_window_to_content)", self.gui)
-        self.assertIn("def _fit_window_to_content", self.gui)
+    def test_launcher_uses_compact_viewport_and_scrolls_only_content(self) -> None:
+        self.assertIn("base_width=1000, base_height=640", self.gui)
+        self.assertIn("shell.rowconfigure(3, weight=1)", self.gui)
+        self.assertIn("self._build_actions(shell).grid(row=4", self.gui)
         self.assertIn("self.page.winfo_reqheight()", self.gui)
         self.assertIn("window_work_area(self.root)", self.gui)
-        self.assertNotIn("screen_height * 0.94", self.gui)
-        self.assertIn("def _update_page_scrollbar", self.gui)
         self.assertIn("self.page_scrollbar.grid_remove()", self.gui)
         self.assertIn("content_height > viewport_height", self.gui)
+        fit = self.gui.split("def _fit_window_to_content", 1)[1].split("def _build_extension_sidebar", 1)[0]
+        self.assertNotIn("winfo_reqheight", fit)
+        self.assertNotIn("winfo_reqwidth", fit)
 
     def test_main_page_mousewheel_scrolls_blank_area_without_hijacking_nested_scrollers(self) -> None:
         self.assertIn('self.root.bind_all("<MouseWheel>", self._on_mousewheel, add="+")', self.gui)
@@ -45,40 +49,37 @@ class Gui042RegressionTests(unittest.TestCase):
         self.assertIn("from .dpi import (", self.gui)
         self.assertIn("window_work_area", self.gui)
         fit_block = self.gui.split("def _fit_window_to_content", 1)[1].split("def _build_extension_sidebar", 1)[0]
-        self.assertIn("work_left, work_top, work_right, work_bottom", fit_block)
+        self.assertIn("left, top, right, bottom", fit_block)
         self.assertIn("max_height", fit_block)
         self.assertIn("self.root.winfo_y()", fit_block)
         self.assertIn("self.root.geometry", fit_block)
 
-    def test_main_settings_cards_can_collapse_individually_or_together(self) -> None:
-        self.assertIn("self._collapsible_sections", self.gui)
-        self.assertIn("def _register_collapsible_section", self.gui)
-        self.assertIn("def _toggle_section", self.gui)
-        self.assertIn("def _toggle_all_sections", self.gui)
-        self.assertIn('text="全部折叠"', self.gui)
-        self.assertIn('text="收起 ▴"', self.gui)
-        self.assertIn('self._set_widget_text(button, "展开 ▾" if collapsed else "收起 ▴")', self.gui)
-        self.assertIn('self._register_collapsible_section("local"', self.gui)
-        self.assertIn('self._register_collapsible_section("tunnel"', self.gui)
-        self.assertIn('"log",\n            log_card,', self.gui)
-        self.assertIn("widget.grid_remove()", self.gui)
-        self.assertIn("self.root.after_idle(self._fit_window_to_content)", self.gui)
+    def test_main_sections_are_independent_pages_with_pinned_actions(self) -> None:
+        self.assertIn('("local", "工作区与权限")', self.gui)
+        self.assertIn('("tunnel", "连接设置")', self.gui)
+        self.assertIn('("log", "运行日志")', self.gui)
+        self.assertIn('("extensions", "扩展与 Skills")', self.gui)
+        self.assertIn("self._settings_cards[key].grid()", self.gui)
+        self.assertIn("self._log_card.grid()", self.gui)
+        self.assertIn("self.extension_sidebar.grid()", self.gui)
+        self.assertIn("self._build_actions(shell).grid(row=4", self.gui)
 
-    def test_toggle_all_sections_batches_layout_reflow_once(self) -> None:
-        set_block = self.gui.split("def _set_section_collapsed", 1)[1].split("def _toggle_all_sections", 1)[0]
-        all_block = self.gui.split("def _toggle_all_sections", 1)[1].split("def _sync_sections_toggle_button", 1)[0]
-        self.assertIn("defer_layout: bool = False", set_block)
-        self.assertIn("if not defer_layout:", set_block)
-        self.assertEqual(set_block.count("self.root.after_idle(self._fit_window_to_content)"), 1)
-        self.assertIn("self._set_section_collapsed(key, collapse, defer_layout=True)", all_block)
-        self.assertEqual(all_block.count("self.root.after_idle(self._fit_window_to_content)"), 1)
+    def test_page_switch_does_not_force_window_fit_or_recreate_forms(self) -> None:
+        switch = self.gui.split("def _show_main_page", 1)[1].split("def _wrap_label", 1)[0]
+        self.assertIn("if key == self._active_page", switch)
+        self.assertIn("self._settings_cards[key].grid()", switch)
+        self.assertNotIn("self.root.geometry(", switch)
+        self.assertNotIn("_schedule_window_fit(", switch)
+        self.assertNotIn("child.destroy()", switch)
+        self.assertNotIn("_build_local_settings(", switch)
+        self.assertNotIn("_build_tunnel_settings(", switch)
 
     def test_comfyui_first_run_is_explicit_instead_of_silent(self) -> None:
         self.assertIn("服务：正在启动 / 检测…", self.gui)
         self.assertIn("服务：等待配置安装目录 · 自动启动尚未执行", self.gui)
         self.assertIn("未选择（首次需配置）", self.gui)
         self.assertIn("ComfyUI 尚未配置安装目录；自动启动会等待首次选择", self.gui)
-        self.assertIn("if not self._sidebar_visible:\n                    self._toggle_extension_sidebar()", self.gui)
+        self.assertIn("if not self._sidebar_visible:\n                self._toggle_extension_sidebar()", self.gui)
 
     def test_managed_services_get_a_bounded_second_startup_reconciliation_pass(self) -> None:
         self.assertIn("self.root.after(300, lambda: self._initialize_managed_services(final_pass=False))", self.gui)
@@ -87,12 +88,16 @@ class Gui042RegressionTests(unittest.TestCase):
         self.assertIn("托管服务自动启动检查：", self.gui)
         self.assertIn("Extension 当前未加载", self.gui)
 
-    def test_sidebar_toggle_does_not_rebuild_extension_cards_on_every_open(self) -> None:
-        toggle_block = self.gui.split("def _toggle_extension_sidebar", 1)[1].split("def _refresh_extension_sidebar", 1)[0]
-        self.assertNotIn("self._refresh_extension_sidebar()", toggle_block)
-        self.assertIn("self.extension_sidebar.grid()", toggle_block)
-        self.assertIn("self.extension_sidebar.grid_remove()", toggle_block)
-        self.assertEqual(toggle_block.count("self.root.after_idle(self._fit_window_to_content)"), 1)
+    def test_extension_page_reuses_cards_and_background_scan(self) -> None:
+        switch = self.gui.split("def _show_main_page", 1)[1].split("def _wrap_label", 1)[0]
+        refresh = self.gui.split("def _refresh_extension_sidebar", 1)[1].split("def _render_skill_pack_section", 1)[0]
+        self.assertIn("self._refresh_extension_sidebar()", switch)
+        self.assertIn("self._request_sidebar_catalog()", switch)
+        self.assertIn("if not self._sidebar_needs_render:", refresh)
+        self.assertLess(refresh.index("if not self._sidebar_needs_render:"), refresh.index("child.destroy()"))
+        self.assertNotIn("self.extension_registry.describe(", switch + refresh)
+        self.assertIn("self.extension_sidebar.grid()", switch)
+        self.assertIn("self.extension_sidebar.grid_remove()", switch)
 
     def test_dynamic_workspace_adapter_status_is_not_misreported_as_unloaded(self) -> None:
         item = {
@@ -148,7 +153,7 @@ class Gui042RegressionTests(unittest.TestCase):
 
     def test_guide_does_not_list_comfyui_as_a_global_capability(self) -> None:
         self.assertNotIn("测试/构建/EXE/APK/GitHub/本地 ComfyUI", self.gui)
-        self.assertIn("插件授权与本地 ComfyUI 在右侧 Extensions 单独管理", self.gui)
+        self.assertIn("插件授权与本地 ComfyUI 在扩展与 Skills 页单独管理", self.gui)
 
 
 if __name__ == "__main__":

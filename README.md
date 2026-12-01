@@ -12,10 +12,14 @@
 
 **A safer, local-first bridge between AI clients and a small set of folders you explicitly choose.**
 
-FolderBridge MCP is a zero-dependency Python MCP server plus a desktop launcher. It lets ChatGPT on the web—or any client that supports local stdio MCP—inspect and carefully edit a bounded local workspace. It deliberately avoids a public HTTP server, arbitrary shell access, telemetry, and silent background services. The Windows launcher can switch the complete user-facing interface between Chinese and English with the persistent `中文 / EN` button immediately to the left of the connection guide; changing language does not reconfigure or reconnect the Tunnel.
+FolderBridge MCP has a zero-dependency Python core plus a desktop launcher. Its default stdio mode lets ChatGPT on the web—or any client that supports local stdio MCP—inspect and carefully edit a bounded local workspace. It provides no arbitrary shell access, telemetry, or automatic public listener. An opt-in shared Host and separately installed OAuth Gateway candidate support concurrent OpenAI Tunnel and generic MCP clients; the Gateway is an optional dependency and requires explicit configuration. The Windows launcher can switch the complete user-facing interface between Chinese and English with the persistent `中文 / EN` button immediately to the left of the connection guide; changing language does not reconfigure or reconnect the Tunnel.
 
 > [!IMPORTANT]
 > This project is in an early public beta. It reduces the attack surface; it is not an operating-system sandbox. Only expose folders and repositories you trust.
+
+## Optional dual-client architecture candidate
+
+The [dual-ingress upgrade runbook](docs/dual-ingress.md) describes `host --from-launcher`, the `attach` stdio relay, and the separate OAuth Gateway. Both ingress paths share one runtime, plugin registry, job manager and workspace mutation locks. Existing external plugins and exact-hash approvals remain in use. Default Launcher/Tunnel behavior is unchanged until an explicit cutover; Funnel, external OAuth and real Gemini dual-client acceptance are not yet complete. See the experimental deployment guide.
 
 ## Extend FolderBridge without rebuilding it
 
@@ -54,6 +58,12 @@ The public source and installation layout is under [`Plugins/extensions/`](Plugi
 | **Video Storyboard Production** (`video-storyboard-production`) | 1.0.0 | Six narration-first AI-video methods covering continuity, storyboard design, shot specification, MiniMax H3/ComfyUI planning, orchestration, and generated-video review. |
 
 Public Pack source lives under [`Plugins/skill-packs/`](Plugins/skill-packs/). A custom Pack can add project-specific methodology without receiving executable permissions, while an Extension is the right mechanism when the integration needs bounded local actions or external-process/API access.
+
+## 0.9.0 highlights
+
+- **Responsive Windows launcher:** four dedicated pages for workspaces and permissions, connection settings, runtime logs, and Extensions & Skills. The connection status and main actions remain visible. A compact, DPI-aware viewport replaces content-driven window growth.
+- **Responsiveness:** plugin and Skill discovery, connection-health checks and log processing no longer repeatedly block the UI thread; repeated layout work is coalesced. The core reuses a single extension scan within each `server_info` request, separates stdio response delivery from execution, and moves slow task cancellation and worker cleanup out of the status path.
+- **Experimental shared runtime:** optional loopback Host, stdio relay and separately installed OAuth Gateway share the existing plugin ABI, jobs, transactions and workspace locks. Existing OpenAI Tunnel remains the default. This is not a completed Gemini/Funnel deployment; no public listener starts automatically.
 
 ## 0.8.40 highlights
 
@@ -148,7 +158,7 @@ See [the changelog](docs/CHANGELOG.md) for the full release history and [Extensi
 - **Read-only by default:** switch to read/write explicitly in the launcher.
 - **Conflict-safe edits:** existing files require the SHA-256 returned by the last read; stale edits fail instead of overwriting newer work.
 - **No arbitrary shell:** optional tasks are named, locally reviewed, and approved by exact config hash.
-- **No public listener:** the MCP server uses stdio only.
+- **No public listener by default:** the default MCP server uses stdio; the opt-in shared Host binds only to loopback.
 - **No telemetry:** FolderBridge itself makes no network requests.
 - **Secret-aware launcher:** the OpenAI Runtime API key stays in memory and is removed before the local MCP process can use it.
 - **Beginner-friendly desktop UI:** an add/remove folder list, global access mode, Tunnel setup, diagnostics, start/stop, process monitoring, and redacted logs live in one window.
@@ -380,7 +390,7 @@ For direct stdio clients, repeat `--capability <name>` on the `serve` or `client
 
 ## Extensions
 
-FolderBridge Extension ABI v1 is the preferred way to add future global integrations such as ComfyUI, FFmpeg, Blender, Ollama, ADB, or other local tools without changing the MCP tool catalog. The Windows launcher has a default-collapsed **Extensions** sidebar that hot-scans the user extension directory, shows installed/approved/loaded state, and lets you approve or disable plugins while the Tunnel remains connected.
+FolderBridge Extension ABI v1 is the preferred way to add future global integrations such as ComfyUI, FFmpeg, Blender, Ollama, ADB, or other local tools without changing the MCP tool catalog. The Windows launcher has a dedicated **Extensions & Skills** page that hot-scans the user extension directory, shows installed/approved/loaded state, and lets you approve or disable plugins while the Tunnel remains connected.
 
 Each extension is a directory containing at least `folderbridge-extension.json` and `plugin.py`. External plugins are approved against the exact SHA-256 of the complete plugin directory plus the declared permission list; changing any file or permission makes the approval stale. Extensions execute in a separate subprocess with a cleaned environment, bounded protocol I/O, and a declared timeout. This isolates crashes and protocol pollution, but it is **not an OS security sandbox**: use a VM/container for untrusted plugin code.
 
@@ -388,7 +398,7 @@ Workspace-specific adaptation should use `workspace_adapter.mode=dynamic` with `
 
 Keep public Extension actions **small, fixed, and semantically bounded**. Do not expose aggregate `run-all`, `verification-suite`, or `do-everything` actions that bundle dozens of independent tests/checks or a multi-stage pipeline into one foreground MCP call. Split them into fixed allowlisted actions with predictable timeout/output bounds and let the client invoke those steps in order. A read-only `verification-plan` may return the recommended sequence without executing it. A genuinely atomic long-running operation may use host-owned Job mode when the connected client can reliably query/cancel jobs, but Job mode should not be used to hide an action that should have been decomposed.
 
-ComfyUI is a reference **external hot-load Extension**, distributed from `Plugins/extensions/comfyui` and intentionally not bundled into `FolderBridge.exe`. Its status action checks the fixed loopback endpoint `127.0.0.1:8188`; workflow execution requires exact-hash approval in the Extensions sidebar. The Windows launcher can separately manage the local ComfyUI process itself: choose a supported Portable root (`python_embeded\\python.exe` + `ComfyUI\\main.py`) or source root (`main.py` + `.venv\\Scripts\\python.exe` / `venv\\Scripts\\python.exe`) once, and the launcher can auto-start it with explicit Python/main.py arguments, `shell=False`, fixed `--fast-disk`, and fixed `127.0.0.1:8188` binding. If that endpoint is already online before FolderBridge starts it, the service is marked external and reused rather than duplicated. The managed-service controller and the external Extension runtime are deliberately separate components.
+ComfyUI is a reference **external hot-load Extension**, distributed from `Plugins/extensions/comfyui` and intentionally not bundled into `FolderBridge.exe`. Its status action checks the fixed loopback endpoint `127.0.0.1:8188`; workflow execution requires exact-hash approval on the Extensions & Skills page. The Windows launcher can separately manage the local ComfyUI process itself: choose a supported Portable root (`python_embeded\\python.exe` + `ComfyUI\\main.py`) or source root (`main.py` + `.venv\\Scripts\\python.exe` / `venv\\Scripts\\python.exe`) once, and the launcher can auto-start it with explicit Python/main.py arguments, `shell=False`, fixed `--fast-disk`, and fixed `127.0.0.1:8188` binding. If that endpoint is already online before FolderBridge starts it, the service is marked external and reused rather than duplicated. The managed-service controller and the external Extension runtime are deliberately separate components.
 
 Managed-service ownership is intentionally stricter than Extension permissions. FolderBridge stores only `install_root` and `auto_start`, never a PID or arbitrary command. Only the in-memory `Popen` handle created by the current launcher run is considered owned and stoppable. FolderBridge never runs a user-selected BAT/CMD for ComfyUI and never looks up or kills an unknown process merely because it occupies port 8188. On exit it stops owned managed services before Tunnel/MCP; external ComfyUI remains running.
 
@@ -421,13 +431,13 @@ FolderBridge treats MCP requests, repository text, and tool output as untrusted 
 - protected local policy files;
 - `shell=False`, fixed argument arrays, clean task environments, and timeouts;
 - extension manifests reject unknown/overbroad permission names, extension approvals bind exact code hashes and permissions, and plugin execution is moved out of the MCP process;
-- no inbound network listener and no FolderBridge telemetry.
+- no automatic public network listener and no FolderBridge telemetry.
 
 Read [the complete security model](docs/security-model.md). To report a vulnerability, follow [the security policy](.github/SECURITY.md).
 
 ## Development
 
-There are no third-party runtime dependencies.
+The default core has no third-party runtime dependencies; the experimental gateway is optional.
 
 ```powershell
 python -m unittest discover -s tests -v
@@ -445,7 +455,7 @@ python -m venv .build-venv
 .\scripts\build_windows.ps1 -Python .\.build-venv\Scripts\python.exe
 ```
 
-Artifacts and a SHA-256 file are written to `release\windows-x64`.
+Local builds write the EXE and SHA-256 file to `release\candidates\v<project-version>\windows-x64`, with plugin ZIPs and the privacy receipt under the same versioned root. Existing release files are preserved. Use `-ReleaseRoot release` for the established publication layout; the GitHub Release workflow sets this explicitly.
 
 ### Publish a GitHub Release
 
@@ -460,3 +470,4 @@ FolderBridge's project-authored code and documentation are licensed under the [A
 The bundled `folderbridge-engineering` Skill Pack contains condensed/adapted methodology text derived from selected Skills in Matt Pocock's [`mattpocock/skills`](https://github.com/mattpocock/skills) project. Upstream copyright is held by Matt Pocock and the upstream material is licensed under MIT. FolderBridge preserves the attribution and full MIT permission notice in [`skill_packs/matt-pocock-engineering/NOTICE.md`](skill_packs/matt-pocock-engineering/NOTICE.md) and [`LICENSE.upstream-MIT.txt`](skill_packs/matt-pocock-engineering/LICENSE.upstream-MIT.txt). The Pack is a FolderBridge adaptation, not the official Matt Pocock plugin, and no affiliation or endorsement is implied.
 
 FolderBridge MCP is an independent open-source project. It is not affiliated with, endorsed by, or sponsored by OpenAI. ChatGPT, OpenAI, MCP, and other product names belong to their respective owners.
+

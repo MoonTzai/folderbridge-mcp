@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$Python = "python"
+    [string]$Python = "python",
+    [string]$ReleaseRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,7 +19,6 @@ if (-not $env:USERPROFILE) {
 }
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$releaseDir = Join-Path $projectRoot "release\windows-x64"
 $workDir = Join-Path $projectRoot ".build\pyinstaller"
 $specDir = Join-Path $projectRoot ".build"
 $bundledExtensions = @("office", "skill-engine")
@@ -41,7 +41,6 @@ $publicExternalExtensions = @(
     "testonline-host",
     "windows-capture-toolkit"
 )
-$externalReleaseDir = Join-Path $projectRoot "release\external-extensions"
 $externalReleaseFileAllowlists = @{
     "git-publisher" = @("folderbridge-extension.json", "plugin.py", "README.md")
     # Only these public runtime/installer files are released. Never add local
@@ -106,6 +105,28 @@ if (Test-Path -LiteralPath $retiredFileOpsDir -PathType Container) {
 
 Push-Location $projectRoot
 try {
+    # Local builds are side-by-side candidates. CI explicitly selects "release"
+    # to retain its established publication layout.
+    if ([string]::IsNullOrWhiteSpace($ReleaseRoot)) {
+        $artifactVersion = & $Python -c "import pathlib,sys,tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))['project']['version'])" (Join-Path $projectRoot "pyproject.toml")
+        if ($LASTEXITCODE -ne 0) { throw "Cannot read the project version for a side-by-side build." }
+        $artifactVersion = ([string]$artifactVersion).Trim()
+        if ($artifactVersion -notmatch '^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$') {
+            throw "Invalid project version for a build directory: $artifactVersion"
+        }
+        $ReleaseRoot = Join-Path $projectRoot "release\candidates\v$artifactVersion"
+    }
+    elseif (-not [IO.Path]::IsPathRooted($ReleaseRoot)) {
+        $ReleaseRoot = Join-Path $projectRoot $ReleaseRoot
+    }
+    $releaseRootPath = [IO.Path]::GetFullPath($ReleaseRoot)
+    $releaseDir = Join-Path $releaseRootPath "windows-x64"
+    $externalReleaseDir = Join-Path $releaseRootPath "external-extensions"
+    Write-Host "Artifact root: $releaseRootPath"
+
+    Write-Host "Launcher layout, localization and responsiveness regression checks..."
+    & $Python -m unittest discover -s tests -p "test_gui_*.py" -v
+    if ($LASTEXITCODE -ne 0) { throw "Launcher regression tests failed: $LASTEXITCODE" }
     Write-Host "Download Toolkit public HTTPS and Clash Fake-IP targeted tests..."
     & $Python -m unittest discover -s tests -p "test_external_download_toolkit.py" -v
     if ($LASTEXITCODE -ne 0) { throw "Download Toolkit targeted tests failed: $LASTEXITCODE" }
@@ -254,7 +275,7 @@ try {
     }
 
     # Final artifact-level privacy gate (ZIP entries and EXE bytes), not just source review.
-    & $Python (Join-Path $projectRoot "scripts\audit_release_public_privacy.py")
+    & $Python (Join-Path $projectRoot "scripts\audit_release_public_privacy.py") --release-root $releaseRootPath
     if ($LASTEXITCODE -ne 0) { throw "Public Release artifact privacy check failed: $LASTEXITCODE" }
 
     Write-Host "Built: $executable"

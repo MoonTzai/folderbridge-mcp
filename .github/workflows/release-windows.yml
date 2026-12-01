@@ -120,7 +120,7 @@ jobs:
           $env:TMPDIR = $testTemp
           & python -c "import pathlib,tempfile; p=pathlib.Path(tempfile.mkdtemp()); assert p == p.resolve(strict=True), (p, p.resolve(strict=True)); p.rmdir()"
           if ($LASTEXITCODE -ne 0) { throw "Build-step temporary root is not canonical." }
-          & ./scripts/build_windows.ps1 -Python python
+          & ./scripts/build_windows.ps1 -Python python -ReleaseRoot release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify packaged executable again

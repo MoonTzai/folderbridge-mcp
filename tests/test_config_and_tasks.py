@@ -24,16 +24,14 @@ from folderbridge_mcp.tools import ToolRuntime
 class ConfigAndTaskTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name)
         self.root = self.base / "repo"
         self.state = self.base / "state"
         self.root.mkdir()
         self.env = patch.dict(os.environ, {"LOCALAPPDATA": str(self.state)})
         self.env.start()
-
-    def tearDown(self) -> None:
-        self.env.stop()
-        self.temporary.cleanup()
+        self.addCleanup(self.env.stop)
 
     def write_config(self, tasks: dict[str, object]) -> None:
         (self.root / CONFIG_NAME).write_text(
@@ -91,6 +89,9 @@ class ConfigAndTaskTests(unittest.TestCase):
         self.write_config({"check": {"argv": [sys.executable, "task.py"], "timeout_seconds": 10}})
         config = load_config(self.root, required=True)
         runtime = ToolRuntime(self.root, config, allow_tasks=True)
+        # Drain runtime-owned diagnostic writes before reverting the temporary
+        # environment or removing its state directory (cleanups run LIFO).
+        self.addCleanup(runtime.close)
         denied = runtime.call("run_task", {"name": "check"})
         self.assertTrue(denied["isError"])
         self.assertEqual(denied["structuredContent"]["error"]["code"], "CONFIG_NOT_TRUSTED")

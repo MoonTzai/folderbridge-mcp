@@ -1,0 +1,14 @@
+# Example only. Supply actual IdP and owner subject values locally.
+# No OAuth signing key, provider client secret or backend token belongs here.
+[gateway]
+public_url = "https://your-device.your-tailnet.ts.net/mcp/v1"
+issuer = "https://identity.example.com/realms/folderbridge"
+jwks_uri = "https://identity.example.com/realms/folderbridge/protocol/openid-connect/certs"
+owner_subjects = ["replace-with-the-owner-sub-claim-from-your-identity-provider"]
+# The host-created per-user shared-host/credentials.json supplies the gateway
+# URL and secret by default. Only set backend_url for an explicit env override.
+# backend_url = "http://127.0.0.1:8765/mcp"
+backend_token_env = "FOLDERBRIDGE_GATEWAY_BACKEND_TOKEN"
+required_scope = "folderbridge:access"
+algorithm = "RS256"
+port = 8766

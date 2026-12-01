@@ -12,10 +12,14 @@
 
 **在 AI 客户端与一组由你明确选择的本地文件夹之间，建立更安全的本地优先桥梁。**
 
-FolderBridge MCP 是一个零第三方依赖的 Python MCP 服务器和桌面启动器。它让 ChatGPT 网页端或其他支持本地 stdio MCP 的客户端，在明确边界内查看并谨慎修改本地工作区。项目主动舍弃了公网 HTTP 服务器、任意 Shell、遥测以及静默常驻服务。Windows Launcher 现在可通过“连接设置向导”左侧固定的 `中文 / EN` 按钮切换完整用户界面；语言选择会持久化，但不会改变 Tunnel 配置指纹，也不会触发重新连接。
+FolderBridge MCP 的 Python 核心保持零第三方依赖，并提供桌面启动器。默认 stdio 模式让 ChatGPT 网页端或其他支持本地 stdio MCP 的客户端，在明确边界内查看并谨慎修改本地工作区。项目不提供任意 Shell、遥测或自动开启的公网监听。可选的共享 Host 与单独安装的 OAuth Gateway 候选支持 OpenAI Tunnel 和通用 MCP 客户端并发；Gateway 使用独立的可选依赖，需要显式配置。Windows Launcher 现在可通过“连接设置向导”左侧固定的 `中文 / EN` 按钮切换完整用户界面；语言选择会持久化，但不会改变 Tunnel 配置指纹，也不会触发重新连接。
 
 > [!IMPORTANT]
 > 项目目前处于早期公开测试阶段。它可以缩小攻击面，但不是操作系统级沙箱。只应开放你信任的文件夹和代码仓库。
+
+## 可选双客户端架构候选
+
+[双入口升级说明](docs/dual-ingress.md) 包含 `host --from-launcher`、`attach` stdio relay 与独立 OAuth Gateway 的配置、验证和回滚步骤。两条入口共用一个 Runtime、插件注册表、Job 管理器及工作区修改锁，沿用现有外源插件和 exact-hash 批准。默认 Launcher／Tunnel 行为只在显式切换后改变；真实 Funnel、外部 OAuth 和 Gemini 双客户端端到端验收尚未完成；详见实验性部署说明。
 
 ## 不重打包主程序，也能自由扩展
 
@@ -54,6 +58,12 @@ Skill Pack 是另一条扩展轴，主要承载**方法论、领域知识、审�
 | **Video Storyboard Production** (`video-storyboard-production`) | 1.0.0 | 6 个旁白驱动 AI 视频方法：连续性、分镜、镜头规格、MiniMax H3/ComfyUI 规划、生产编排与成片审查。 |
 
 公开 Pack 源码位于 [`Plugins/skill-packs/`](Plugins/skill-packs/)。如果只是希望加入项目方法、领域规则或工作规范，可以使用 Skill Pack 而不给它任何可执行权限；只有确实需要本地动作、进程或 API 集成时，才使用 Extension。
+
+## 0.9.0 版本亮点
+
+- **自适应桌面启动器**：工作区与权限、连接设置、运行日志、扩展与 Skills 分页展示，连接状态和主要操作固定可见；按 DPI 缩放和窗口宽度自适应，不再由内容撑大窗口。
+- **响应性能**：插件与 Skill 扫描、健康检查、日志处理移出界面阻塞路径，合并重复布局；核心在单次全局查询内复用插件扫描，分离 stdio 响应写出与执行，后台处理耗时取消和清理。
+- **实验性双入口**：共享 Host、stdio relay、独立 OAuth Gateway 保留现有插件 ABI、Jobs、事务与工作区锁。默认仍使用 OpenAI Tunnel，不自动开放公网；Gemini/Funnel 真实接入尚待验证。
 
 ## 0.8.40 重点更新
 
@@ -461,3 +471,4 @@ FolderBridge 自行创作的项目代码与文档采用 [Apache License 2.0](LIC
 内置的 `folderbridge-engineering` Skill Pack 含有基于 Matt Pocock 的 [`mattpocock/skills`](https://github.com/mattpocock/skills) 中选定工程 Skills 精简／改编的方法文本。上游版权归 Matt Pocock 所有，上游内容采用 MIT License。FolderBridge 在 [`skill_packs/matt-pocock-engineering/NOTICE.md`](skill_packs/matt-pocock-engineering/NOTICE.md) 与 [`LICENSE.upstream-MIT.txt`](skill_packs/matt-pocock-engineering/LICENSE.upstream-MIT.txt) 中保留来源、归属与完整 MIT 许可文本。该 Pack 是 FolderBridge 的适配版本，不是 Matt Pocock 官方插件，也不暗示 Matt Pocock 或 AI Hero 对 FolderBridge 的从属、背书或赞助关系。
 
 FolderBridge MCP 是独立开源项目，与 OpenAI 不存在从属、背书或赞助关系。ChatGPT、OpenAI、MCP 及其他产品名称归各自权利人所有。
+

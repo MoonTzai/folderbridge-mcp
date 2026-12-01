@@ -35,6 +35,7 @@ from .extensions import (
     MAX_FOREGROUND_EXTENSION_WORKERS,
     MAX_RETAINED_FINISHED_JOBS,
     MAX_RUNNING_EXTENSION_JOBS,
+    ExtensionRecord,
     ExtensionRegistry,
 )
 from .flight_recorder import FlightRecorder
@@ -660,11 +661,20 @@ class ToolRuntime:
 
     def _server_info(self, arguments: dict[str, Any]) -> dict[str, Any]:
         _require_only(arguments, set())
+        # The installed trees are identical across workspace views. Hash them
+        # once for this response, then compute each workspace's applicability
+        # and current trust separately. Do not cache this across requests.
+        try:
+            extension_snapshot = self.extensions.scan()
+        except Exception as exc:
+            # Preserve the existing per-workspace/global diagnostic paths
+            # without repeating a failed disk scan for every workspace.
+            extension_snapshot = exc
         summaries: list[dict[str, Any]] = []
         issues: list[dict[str, Any]] = []
         for target in self._targets:
             try:
-                summary = self._target_summary(target)
+                summary = self._target_summary(target, extension_snapshot=extension_snapshot)
             except Exception as exc:
                 diagnostic = self._diagnostic(
                     stage="workspace-summary",
@@ -684,7 +694,7 @@ class ToolRuntime:
                 })
 
         try:
-            global_extensions = self._extension_summary(None)
+            global_extensions = self._extension_summary(None, snapshot=extension_snapshot)
         except Exception as exc:
             diagnostic = self._diagnostic(
                 stage="global-extension-summary",
@@ -991,7 +1001,12 @@ class ToolRuntime:
             },
         }
 
-    def _target_summary(self, target: _WorkspaceTarget) -> dict[str, Any]:
+    def _target_summary(
+        self,
+        target: _WorkspaceTarget,
+        *,
+        extension_snapshot: tuple[dict[str, ExtensionRecord], list[dict[str, str]]] | Exception | None = None,
+    ) -> dict[str, Any]:
         root_available, root_diagnostic = self._target_root_diagnostic(target)
         if not root_available:
             assert root_diagnostic is not None
@@ -1020,7 +1035,7 @@ class ToolRuntime:
         else:
             capability_diagnostics = []
         try:
-            extensions = self._extension_summary(target.root)
+            extensions = self._extension_summary(target.root, snapshot=extension_snapshot)
         except Exception as exc:
             root_available, root_diagnostic = self._target_root_diagnostic(target)
             if not root_available:
@@ -1069,8 +1084,15 @@ class ToolRuntime:
             "extensions": extensions,
         }
 
-    def _extension_summary(self, workspace: Path | None) -> dict[str, Any]:
-        description = self.extensions.describe(workspace, include_action_schemas=False)
+    def _extension_summary(
+        self,
+        workspace: Path | None,
+        *,
+        snapshot: tuple[dict[str, ExtensionRecord], list[dict[str, str]]] | Exception | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(snapshot, Exception):
+            raise snapshot
+        description = self.extensions.describe(workspace, include_action_schemas=False, snapshot=snapshot)
         return {
             "installed": [
                 {

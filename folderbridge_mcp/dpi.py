@@ -106,7 +106,6 @@ def window_work_area(window: TkWindow) -> tuple[int, int, int, int]:
                 ("dwFlags", wintypes.DWORD),
             ]
 
-        window.update_idletasks()
         monitor_from_window = ctypes.windll.user32.MonitorFromWindow
         monitor_from_window.argtypes = [ctypes.c_void_p, wintypes.DWORD]
         monitor_from_window.restype = ctypes.c_void_p
@@ -170,7 +169,6 @@ def window_dpi(window: TkWindow) -> int:
         try:
             import ctypes
 
-            window.update_idletasks()
             get_dpi = ctypes.windll.user32.GetDpiForWindow
             get_dpi.argtypes = [ctypes.c_void_p]
             get_dpi.restype = ctypes.c_uint

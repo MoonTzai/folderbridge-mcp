@@ -46,6 +46,7 @@ from .i18n import contains_cjk, normalize_language, translate_text
 from .managed_services import ManagedServiceError, default_managed_service_manager
 from .security import ToolError
 from .skills import SkillEngine, skill_pack_root_path
+from .sidebar_catalog import SidebarCatalog
 from .update_check import LATEST_RELEASES_URL, UpdateCheckResult, check_for_updates
 from .setup_guide import (
     CHATGPT_INVOCATION_EXAMPLE,
@@ -64,7 +65,11 @@ HELP_URL = "https://help.openai.com/en/articles/12584461-developer-mode-and-full
 PYTHON_WINDOWS_URL = "https://www.python.org/downloads/windows/"
 NODE_DOWNLOAD_URL = "https://nodejs.org/en/download"
 MAX_LOG_CHARS = 180_000
+EVENT_DRAIN_SECONDS = 0.008
+EVENT_DRAIN_MAX_EVENTS = 100
+EVENT_DRAIN_MAX_LOG_CHARS = 32_768
 MANAGED_SERVICE_STATUS_POLL_MS = 2_000
+SIDEBAR_CATALOG_POLL_MS = 30_000
 EXTENSION_SIDEBAR_WIDTH = 380
 EXTENSION_SIDEBAR_CONTENT_WIDTH = 345
 EXTENSION_SIDEBAR_WRAP_WIDTH = 330
@@ -171,7 +176,16 @@ class FolderBridgeLauncher:
         self._localized_vars: list[_LocalizedStringVar] = []
         self._connection_state = "stopped"
         self._connection_pid: int | None = None
+        self._connection_render_key: tuple[object, ...] | None = None
+        self._ui_thread_id = threading.get_ident()
+        # Lifecycle acknowledgements must not compete with raw output for slots.
         self.events: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=1_000)
+        self._log_events: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=1_000)
+        self._log_batch: list[str] | None = None
+        self._log_batch_chars = 0
+        self._process_poll_inflight = False
+        self._process_poll_epoch = 0
+        self._process_poll_error_reported = False
         self.flight_recorder = FlightRecorder("launcher")
         self.supervisor = TunnelSupervisor(self._queue_tunnel_output, flight_recorder=self.flight_recorder)
         self.flight_recorder.record("launcher.start")
@@ -183,7 +197,12 @@ class FolderBridgeLauncher:
         self._managed_service_prompted: set[str] = set()
         self._managed_service_startup_logged: set[str] = set()
         self._sidebar_visible = False
-        self._collapsible_sections: dict[str, dict[str, object]] = {}
+        self._active_page = ""
+        self._last_settings_page = "local"
+        self._responsive_width: int | None = None
+        self._responsive_labels: list[tuple[ttk.Label, int]] = []
+        self._capability_columns = 0
+        self._extension_canvas_width: int | None = None
         self.extension_vars: dict[str, tk.BooleanVar] = {}
         self.skill_vars: dict[str, tk.BooleanVar] = {}
         self.managed_service_auto_vars: dict[str, tk.BooleanVar] = {}
@@ -203,8 +222,11 @@ class FolderBridgeLauncher:
         self._dpi = 96
         self._ui_scale = 1.0
         self._dpi_refresh_id: str | None = None
+        self._window_fit_id: str | None = None
+        self._page_scrollbar_update_id: str | None = None
         self._update_check_inflight = False
         self._known_update_version: str | None = None
+        self._initialize_sidebar_catalog()
 
         self._create_variables()
         self._configure_window()
@@ -214,7 +236,7 @@ class FolderBridgeLauncher:
         self.root.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
         self.root.bind_all("<Button-4>", self._on_mousewheel, add="+")
         self.root.bind_all("<Button-5>", self._on_mousewheel, add="+")
-        self.root.after_idle(self._fit_window_to_content)
+        self._schedule_window_fit()
         self._refresh_status_cards()
         self._set_connection_state("stopped")
         self._log("启动器已就绪。默认只读，不会保存 Runtime API Key。")
@@ -228,6 +250,8 @@ class FolderBridgeLauncher:
         self.root.after(400, self._poll_dpi)
         self.root.after(500, self._poll_process)
         self.root.after(MANAGED_SERVICE_STATUS_POLL_MS, self._poll_managed_service_statuses)
+        self.root.after_idle(self._request_sidebar_catalog)
+        self.root.after(SIDEBAR_CATALOG_POLL_MS, self._poll_sidebar_catalog)
 
     def _create_variables(self) -> None:
         self.workspace_paths = list(self.settings.workspaces)
@@ -289,7 +313,9 @@ class FolderBridgeLauncher:
     def _set_widget_text(self, widget: tk.Misc, source: str) -> None:
         self._widget_source_text[str(widget)] = source
         try:
-            widget.configure(text=self._t(source))
+            translated = self._t(source)
+            if str(widget.cget("text")) != translated:
+                widget.configure(text=translated)
         except tk.TclError:
             pass
 
@@ -323,7 +349,7 @@ class FolderBridgeLauncher:
                 text=self._t(f"已允许的本地目录（最多 {MAX_WORKSPACES} 个）"),
                 anchor="w",
             )
-        self.root.after_idle(self._fit_window_to_content)
+        self._schedule_window_fit()
 
     def _toggle_language(self) -> None:
         self.settings.language = "en" if self._language == "zh" else "zh"
@@ -346,13 +372,13 @@ class FolderBridgeLauncher:
         work_left, work_top, work_right, work_bottom = window_work_area(self.root)
         work_width = max(1, work_right - work_left)
         work_height = max(1, work_bottom - work_top)
-        width, height = fitted_window_size(self._dpi, work_width, work_height)
+        width, height = fitted_window_size(self._dpi, work_width, work_height, base_width=1000, base_height=640)
         x = work_left + max(0, (work_width - width) // 2)
         y = work_top + max(0, (work_height - height) // 2)
         self.root.geometry(f"{width}x{height}{x:+d}{y:+d}")
         self.root.minsize(
-            min(self._px(820), width),
-            min(self._px(700), height),
+            min(self._px(640), width),
+            min(self._px(420), height),
         )
 
     def _px(self, value: int | float) -> int:
@@ -411,30 +437,36 @@ class FolderBridgeLauncher:
             current_dpi,
             max(1, work_right - work_left),
             max(1, work_bottom - work_top),
+            base_width=1000,
+            base_height=640,
         )
         self.root.minsize(
-            min(self._px(820), width),
-            min(self._px(700), height),
+            min(self._px(640), width),
+            min(self._px(420), height),
         )
         self._refresh_dpi_metrics()
-        self.root.after_idle(self._fit_window_to_content)
+        self._schedule_window_fit()
 
     def _refresh_dpi_metrics(self) -> None:
+        if hasattr(self, "shell"):
+            self.shell.configure(padding=self._px(12))
         if hasattr(self, "page"):
-            self.page.configure(padding=(self._px(24), self._px(20), self._px(24), self._px(20)))
+            self.page.configure(padding=0)
+        for card in getattr(self, "_settings_cards", {}).values():
+            card.configure(padding=self._px(12))
         if hasattr(self, "page_canvas"):
-            self.root.after_idle(lambda: self.page_canvas.configure(scrollregion=self.page_canvas.bbox("all")))
+            self._responsive_width = None
+            self._capability_columns = 0
+            self._apply_responsive_width(self.page_canvas.winfo_width())
+            self._schedule_page_scrollbar_update()
         if hasattr(self, "extension_sidebar"):
-            self.extension_sidebar.configure(width=self._px(EXTENSION_SIDEBAR_WIDTH), padding=self._px(14))
-        if hasattr(self, "extension_sidebar_hint"):
-            self.extension_sidebar_hint.configure(wraplength=self._px(EXTENSION_SIDEBAR_WRAP_WIDTH))
-        if hasattr(self, "extension_canvas"):
-            self.extension_canvas.configure(width=self._px(EXTENSION_SIDEBAR_CONTENT_WIDTH))
-        for label in getattr(self, "_extension_wrapped_labels", []):
-            try:
-                label.configure(wraplength=self._px(EXTENSION_SIDEBAR_WRAP_WIDTH))
-            except tk.TclError:
-                pass
+            self.extension_sidebar.configure(padding=self._px(12))
+            self._apply_extension_wrap(self.extension_canvas.winfo_width())
+        if hasattr(self, "_overview_card"):
+            self._resize_overview()
+        if hasattr(self, "_page_buttons"):
+            for button in self._page_buttons.values():
+                button.configure(pady=self._px(6), padx=self._px(6))
         if hasattr(self, "workspace_tree"):
             self.workspace_tree.column("workspace_id", width=self._px(115))
         if hasattr(self, "status_dot"):
@@ -498,7 +530,7 @@ class FolderBridgeLauncher:
         style.configure("TNotebook", background="#ffffff", borderwidth=0)
         style.configure("TNotebook.Tab", padding=(self._px(12), self._px(8)), font=self._font("tab"))
         style.configure("TEntry", padding=self._px(6), font=self._font("body"))
-        style.configure("TButton", padding=(self._px(10), self._px(7)), font=self._font("button"))
+        style.configure("TButton", padding=(self._px(9), self._px(5)), font=self._font("button"))
         style.configure("Compact.TButton", padding=(self._px(6), self._px(2)), font=self._font("compact_button"))
         style.configure("TRadiobutton", background="#ffffff", font=self._font("body"))
         style.configure("TCheckbutton", background="#ffffff", font=self._font("body"))
@@ -506,179 +538,166 @@ class FolderBridgeLauncher:
         style.configure("Workspace.Treeview.Heading", font=self._font("tree_heading"))
 
     def _build_ui(self) -> None:
-        shell = ttk.Frame(self.root, style="Page.TFrame")
+        # The outer shell owns the viewport. Only the selected content page
+        # can scroll; status, navigation and the main actions stay visible.
+        shell = self.shell = ttk.Frame(self.root, style="Page.TFrame", padding=self._px(12))
         shell.pack(fill="both", expand=True)
         shell.columnconfigure(0, weight=1)
-        shell.rowconfigure(0, weight=1)
+        shell.rowconfigure(3, weight=1)
 
-        main = ttk.Frame(shell, style="Page.TFrame")
+        header = ttk.Frame(shell, style="Page.TFrame")
+        header.grid(row=0, column=0, sticky="ew", pady=(0, self._px(8)))
+        header.columnconfigure(0, weight=1)
+        title = ttk.Frame(header, style="Page.TFrame")
+        title.grid(row=0, column=0, sticky="w")
+        ttk.Label(title, text="FolderBridge MCP", style="Title.TLabel").pack(side="left")
+        ttk.Label(title, text=f"  v{__version__}", style="Subtitle.TLabel").pack(side="left", anchor="s", pady=(0, 3))
+        self.language_button = ttk.Button(header, text="中文 / EN", command=self._toggle_language)
+        self.language_button.grid(row=0, column=1, sticky="e")
+        self.update_button = ttk.Button(header, text="检查更新", command=lambda: self._check_for_updates(automatic=False))
+        self.update_button.grid(row=0, column=2, sticky="e", padx=(6, 0))
+        self.guide_button = ttk.Button(header, text="连接向导", command=self._open_web_setup)
+        self.guide_button.grid(row=0, column=3, sticky="e", padx=(6, 0))
+
+        self._build_overview(shell).grid(row=1, column=0, sticky="ew", pady=(0, self._px(8)))
+
+        nav = ttk.Frame(shell, style="Page.TFrame")
+        nav.grid(row=2, column=0, sticky="ew", pady=(0, self._px(8)))
+        self._page_buttons = {}
+        for column, (key, title_text) in enumerate((
+            ("local", "工作区与权限"), ("tunnel", "连接设置"),
+            ("log", "运行日志"), ("extensions", "扩展与 Skills"),
+        )):
+            nav.columnconfigure(column, weight=1, uniform="page-tab")
+            button = tk.Button(nav, text=title_text, command=lambda page=key: self._show_main_page(page),
+                               font=self._font("tab"), relief="flat", borderwidth=0,
+                               highlightthickness=1, highlightbackground="#dce3ed", highlightcolor="#2563eb",
+                               padx=self._px(6), pady=self._px(6), cursor="hand2")
+            button.grid(row=0, column=column, sticky="ew", padx=(0, 3 if column < 3 else 0))
+            self._page_buttons[key] = button
+
+        content = ttk.Frame(shell, style="Page.TFrame")
+        content.grid(row=3, column=0, sticky="nsew")
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(0, weight=1)
+        self._settings_view = main = ttk.Frame(content, style="Page.TFrame")
         main.grid(row=0, column=0, sticky="nsew")
         main.columnconfigure(0, weight=1)
         main.rowconfigure(0, weight=1)
-        self.page_canvas = tk.Canvas(
-            main,
-            bg="#f4f6fa",
-            highlightthickness=0,
-            borderwidth=0,
-        )
+        self.page_canvas = tk.Canvas(main, bg="#f4f6fa", highlightthickness=0, borderwidth=0)
         self.page_scrollbar = ttk.Scrollbar(main, orient="vertical", command=self.page_canvas.yview)
         self.page_canvas.configure(yscrollcommand=self.page_scrollbar.set)
         self.page_canvas.grid(row=0, column=0, sticky="nsew")
         self.page_scrollbar.grid(row=0, column=1, sticky="ns")
 
-        self.page = ttk.Frame(
-            self.page_canvas,
-            style="Page.TFrame",
-            padding=(self._px(24), self._px(20), self._px(24), self._px(20)),
-        )
-        page = self.page
-        self._page_window_id = self.page_canvas.create_window((0, 0), window=page, anchor="nw")
-        page.bind("<Configure>", self._on_page_content_configure, add="+")
+        self.page = ttk.Frame(self.page_canvas, style="Page.TFrame", padding=0)
+        self._page_window_id = self.page_canvas.create_window((0, 0), window=self.page, anchor="nw")
+        self.page.bind("<Configure>", self._on_page_content_configure, add="+")
         self.page_canvas.bind("<Configure>", self._resize_page_canvas, add="+")
-        page.columnconfigure(0, weight=1)
-        page.rowconfigure(4, weight=1)
+        self.page.columnconfigure(0, weight=1)
+        self._settings_cards = {
+            "local": self._build_local_settings(self.page),
+            "tunnel": self._build_tunnel_settings(self.page),
+        }
+        for card in self._settings_cards.values():
+            card.grid(row=0, column=0, sticky="ew")
+            card.grid_remove()
 
-        header = ttk.Frame(page, style="Page.TFrame")
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 14))
-        header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="FolderBridge MCP", style="Title.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            header,
-            text="把一个或多个明确的本地文件夹安全地接到支持 MCP 的 AI 客户端",
-            style="Subtitle.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
-        self.language_button = ttk.Button(header, text="中文 / EN", command=self._toggle_language)
-        self.language_button.grid(row=0, column=1, rowspan=2, sticky="e")
-        self.update_button = ttk.Button(header, text="检查更新", command=lambda: self._check_for_updates(automatic=False))
-        self.update_button.grid(row=0, column=2, rowspan=2, sticky="e", padx=(8, 0))
-        self.guide_button = ttk.Button(header, text="连接设置向导", command=self._open_web_setup)
-        self.guide_button.grid(row=0, column=3, rowspan=2, sticky="e", padx=(8, 0))
-        self.sections_toggle_button = ttk.Button(
-            header,
-            text="全部折叠",
-            command=self._toggle_all_sections,
-        )
-        self.sections_toggle_button.grid(row=0, column=4, rowspan=2, sticky="e", padx=(8, 0))
-        self.extension_toggle_button = ttk.Button(header, text="扩展与 Skills ▸", command=self._toggle_extension_sidebar)
-        self.extension_toggle_button.grid(row=0, column=5, rowspan=2, sticky="e", padx=(8, 0))
-
-        self._build_overview(page).grid(row=1, column=0, sticky="ew", pady=(0, 12))
-
-        local_card = self._build_local_settings(page)
-        local_card.grid(row=2, column=0, sticky="ew", pady=(0, 12))
-        self._register_collapsible_section("local", local_card, button_column=3)
-
-        tunnel_card = self._build_tunnel_settings(page)
-        tunnel_card.grid(row=3, column=0, sticky="ew", pady=(0, 12))
-        self._register_collapsible_section("tunnel", tunnel_card, button_column=4)
-
-        log_card = self._build_log(page)
-        log_card.grid(row=4, column=0, sticky="nsew", pady=(0, 12))
-        self._register_collapsible_section(
-            "log",
-            log_card,
-            button_parent=self.log_header_bar,
-            button_column=2,
-        )
-        self._build_actions(page).grid(row=5, column=0, sticky="ew")
-
-        self.extension_sidebar = self._build_extension_sidebar(shell)
-        self.extension_sidebar.grid(row=0, column=1, sticky="ns", padx=(0, 12), pady=12)
+        self._log_card = self._build_log(content)
+        self._log_card.grid(row=0, column=0, sticky="nsew")
+        self._log_card.grid_remove()
+        self.extension_sidebar = self._build_extension_sidebar(content)
+        self.extension_sidebar.grid(row=0, column=0, sticky="nsew")
         self.extension_sidebar.grid_remove()
 
-    def _register_collapsible_section(
-        self,
-        key: str,
-        card: ttk.Frame,
-        *,
-        button_column: int,
-        button_parent: ttk.Frame | None = None,
-    ) -> None:
-        content_widgets: list[tk.Misc] = []
-        for child in card.winfo_children():
-            try:
-                row = int(child.grid_info().get("row", 0))
-            except (tk.TclError, TypeError, ValueError):
-                continue
-            if row >= 1:
-                content_widgets.append(child)
+        self._build_actions(shell).grid(row=4, column=0, sticky="ew", pady=(self._px(8), 0))
+        # Returning users usually need to enter their ephemeral Runtime key.
+        self._show_main_page("tunnel" if self.workspace_paths else "local")
 
-        parent = button_parent or card
-        button = ttk.Button(
-            parent,
-            text="收起 ▴",
-            command=lambda section_key=key: self._toggle_section(section_key),
-        )
-        button.grid(row=0, column=button_column, sticky="e", padx=(8, 0))
-        self._collapsible_sections[key] = {
-            "card": card,
-            "widgets": content_widgets,
-            "button": button,
-            "collapsed": False,
-        }
-        self._sync_sections_toggle_button()
-
-    def _toggle_section(self, key: str) -> None:
-        section = self._collapsible_sections.get(key)
-        if section is None:
+    def _show_main_page(self, key: str) -> None:
+        if key == self._active_page or key not in self._page_buttons:
             return
-        self._set_section_collapsed(key, not bool(section.get("collapsed")))
+        previous = self._active_page
+        self._active_page = key
+        self._sidebar_visible = key == "extensions"
+        self._settings_view.grid_remove()
+        self._log_card.grid_remove()
+        self.extension_sidebar.grid_remove()
+        for card in self._settings_cards.values():
+            card.grid_remove()
+        if key in self._settings_cards:
+            self._last_settings_page = key
+            self._settings_view.grid()
+            self._settings_cards[key].grid()
+            self.page_canvas.yview_moveto(0.0)
+            self._schedule_page_scrollbar_update()
+        elif key == "log":
+            self._log_card.grid()
+        else:
+            self.extension_sidebar.grid()
+            self._refresh_extension_sidebar()
+            self._request_sidebar_catalog()
+            self._refresh_managed_service_statuses_async()
+        for name, button in self._page_buttons.items():
+            active = name == key
+            button.configure(bg="#dce8fc" if active else "#ffffff",
+                             fg="#17459b" if active else "#4d5a72",
+                             activebackground="#dce8fc", activeforeground="#17459b")
+        # No root.geometry or disk scans here. Changing pages does not resize
+        # the outer window or discard values in the hidden forms.
 
-    def _set_section_collapsed(self, key: str, collapsed: bool, *, defer_layout: bool = False) -> None:
-        section = self._collapsible_sections.get(key)
-        if section is None:
-            return
-        widgets = section.get("widgets", [])
-        if isinstance(widgets, list):
-            for widget in widgets:
-                if not isinstance(widget, tk.Misc):
-                    continue
-                try:
-                    if collapsed:
-                        widget.grid_remove()
-                    else:
-                        widget.grid()
-                except tk.TclError:
-                    continue
-        section["collapsed"] = bool(collapsed)
-        button = section.get("button")
-        if isinstance(button, ttk.Button):
-            self._set_widget_text(button, "展开 ▾" if collapsed else "收起 ▴")
-        if key == "log":
-            card = section.get("card")
-            if isinstance(card, ttk.Frame):
-                card.rowconfigure(1, weight=0 if collapsed else 1)
-        if not defer_layout:
-            self._sync_sections_toggle_button()
-            self.root.after_idle(self._fit_window_to_content)
+    def _wrap_label(self, label: ttk.Label, reserve: int = 36) -> ttk.Label:
+        self._responsive_labels.append((label, reserve))
+        return label
 
-    def _toggle_all_sections(self) -> None:
-        if not self._collapsible_sections:
+    def _apply_responsive_width(self, width: int) -> None:
+        if width <= 1 or width == self._responsive_width:
             return
-        collapse = any(not bool(section.get("collapsed")) for section in self._collapsible_sections.values())
-        for key in tuple(self._collapsible_sections):
-            self._set_section_collapsed(key, collapse, defer_layout=True)
-        self._sync_sections_toggle_button()
-        self.root.after_idle(self._fit_window_to_content)
-
-    def _sync_sections_toggle_button(self) -> None:
-        if not hasattr(self, "sections_toggle_button") or not self._collapsible_sections:
+        self._responsive_width = width
+        for label, reserve in self._responsive_labels:
+            label.configure(wraplength=max(self._px(120), width - self._px(reserve)))
+        if not hasattr(self, "capability_checks"):
             return
-        all_collapsed = all(bool(section.get("collapsed")) for section in self._collapsible_sections.values())
-        self._set_widget_text(self.sections_toggle_button, "全部展开" if all_collapsed else "全部折叠")
+        columns = 3 if width >= self._px(700) else 2
+        if self._capability_columns != columns:
+            self._capability_columns = columns
+            for index, check in enumerate(self.capability_checks):
+                check.grid(row=index // columns, column=index % columns,
+                           sticky="w", padx=(0, self._px(12)), pady=(0, 2))
 
     def _on_page_content_configure(self, _event: tk.Event[tk.Misc]) -> None:
         if not hasattr(self, "page_canvas"):
             return
-        self.page_canvas.configure(scrollregion=self.page_canvas.bbox("all"))
-        self.root.after_idle(self._update_page_scrollbar)
+        self._schedule_page_scrollbar_update()
 
     def _resize_page_canvas(self, event: tk.Event[tk.Misc]) -> None:
         if not hasattr(self, "_page_window_id"):
             return
-        self.page_canvas.itemconfigure(self._page_window_id, width=max(1, event.width))
-        self.page_canvas.configure(scrollregion=self.page_canvas.bbox("all"))
-        self.root.after_idle(self._update_page_scrollbar)
+        width = max(1, event.width)
+        if width != getattr(self, "_page_canvas_width", None):
+            self.page_canvas.itemconfigure(self._page_window_id, width=width)
+            self._page_canvas_width = width
+        self._apply_responsive_width(width)
+        self._schedule_page_scrollbar_update()
+
+    def _schedule_window_fit(self) -> None:
+        if self._closing or self._window_fit_id is not None:
+            return
+        # Let normal Tk geometry propagation settle without re-entering its
+        # event loop from a layout callback. Start the delay from idle, so a
+        # slow constructor cannot expire it before the first geometry pass.
+        def defer_fit() -> None:
+            if self._closing:
+                self._window_fit_id = None
+                return
+            self._window_fit_id = self.root.after(16, self._fit_window_to_content)
+
+        self._window_fit_id = self.root.after_idle(defer_fit)
+
+    def _schedule_page_scrollbar_update(self) -> None:
+        if self._closing or self._page_scrollbar_update_id is not None:
+            return
+        self._page_scrollbar_update_id = self.root.after_idle(self._update_page_scrollbar)
 
     @staticmethod
     def _is_descendant_of(widget: tk.Misc, ancestor: tk.Misc) -> bool:
@@ -736,47 +755,52 @@ class FolderBridgeLauncher:
         return "break"
 
     def _update_page_scrollbar(self) -> None:
+        self._page_scrollbar_update_id = None
         if self._closing or not hasattr(self, "page_scrollbar") or not hasattr(self, "page"):
             return
         try:
-            self.root.update_idletasks()
+            region = self.page_canvas.bbox("all")
+            if region is not None and region != getattr(self, "_page_scrollregion", None):
+                self.page_canvas.configure(scrollregion=region)
+                self._page_scrollregion = region
             content_height = self.page.winfo_reqheight()
             viewport_height = self.page_canvas.winfo_height()
             needed = content_height > viewport_height + self._px(2)
-            if needed:
-                self.page_scrollbar.grid()
-            else:
+            visible = bool(self.page_scrollbar.winfo_manager())
+            if needed != visible:
+                if needed:
+                    self.page_scrollbar.grid()
+                else:
+                    self.page_scrollbar.grid_remove()
+            if not needed and self.page_canvas.yview()[0] != 0.0:
                 self.page_canvas.yview_moveto(0.0)
-                self.page_scrollbar.grid_remove()
         except tk.TclError:
             return
 
     def _fit_window_to_content(self) -> None:
-        """Fit requested content inside the current monitor work area; scroll when capped."""
+        """Clamp the existing viewport to the monitor, never grow it for content."""
+        self._window_fit_id = None
         if self._closing or not hasattr(self, "page"):
             return
         try:
-            self.root.update_idletasks()
-            work_left, work_top, work_right, work_bottom = window_work_area(self.root)
-            work_width = max(1, work_right - work_left)
-            work_height = max(1, work_bottom - work_top)
-            max_width = max(1, round(work_width * 0.94))
-            max_height = max(1, round(work_height * 0.90))
-            content_width = max(self._px(940), self.page.winfo_reqwidth())
-            content_height = max(self._px(820), self.page.winfo_reqheight() + self._px(8))
-            if self._sidebar_visible and hasattr(self, "extension_sidebar"):
-                content_width += self._px(EXTENSION_SIDEBAR_WIDTH + 12)
-            width = min(content_width, max_width)
-            height = min(content_height, max_height)
-            current_x = int(self.root.winfo_x())
-            current_y = int(self.root.winfo_y())
-            max_x = max(work_left, work_right - width)
-            max_y = max(work_top, work_bottom - height)
-            x = min(max(current_x, work_left), max_x)
-            y = min(max(current_y, work_top), max_y)
-            self.root.geometry(f"{width}x{height}{x:+d}{y:+d}")
-            self.root.minsize(min(self._px(820), width), min(self._px(700), height))
-            self.root.after_idle(self._update_page_scrollbar)
+            if self.root.state() == "zoomed":
+                return
+            left, top, right, bottom = window_work_area(self.root)
+            max_width = max(1, round((right - left) * 0.96))
+            max_height = max(1, round((bottom - top) * 0.92))
+            current_x, current_y = self.root.winfo_x(), self.root.winfo_y()
+            current_width, current_height = self.root.winfo_width(), self.root.winfo_height()
+            if current_width <= 1 or current_height <= 1:
+                return
+            width, height = min(current_width, max_width), min(current_height, max_height)
+            x = min(max(current_x, left), max(left, right - width))
+            y = min(max(current_y, top), max(top, bottom - height))
+            minimum = (min(self._px(640), width), min(self._px(420), height))
+            if self.root.minsize() != minimum:
+                self.root.minsize(*minimum)
+            if (current_width, current_height, current_x, current_y) != (width, height, x, y):
+                self.root.geometry(f"{width}x{height}{x:+d}{y:+d}")
+            self._schedule_page_scrollbar_update()
         except tk.TclError:
             return
 
@@ -784,10 +808,8 @@ class FolderBridgeLauncher:
         frame = ttk.Frame(
             parent,
             style="Card.TFrame",
-            padding=self._px(14),
-            width=self._px(EXTENSION_SIDEBAR_WIDTH),
+            padding=self._px(12),
         )
-        frame.grid_propagate(False)
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(3, weight=1)
 
@@ -810,7 +832,7 @@ class FolderBridgeLauncher:
 
         self.extension_sidebar_hint = ttk.Label(
             frame,
-            text="默认折叠 · 热扫描 · Extensions 与 Skill Packs 分开授权；新增 Skill 不会新增 MCP tool。",
+            text="插件和 Skill Packs 分开授权，支持热加载。文件变更后需重新批准。",
             style="Muted.TLabel",
             wraplength=self._px(EXTENSION_SIDEBAR_WRAP_WIDTH),
         )
@@ -833,29 +855,105 @@ class FolderBridgeLauncher:
         inner = ttk.Frame(canvas, style="Card.TFrame")
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
         inner.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width))
         self.extension_canvas = canvas
+        self._extension_window_id = window_id
         self.extension_list_frame = inner
-        self._refresh_extension_sidebar()
+        canvas.bind("<Configure>", self._resize_extension_canvas, add="+")
         return frame
 
-    def _rescan_extensions(self) -> None:
+    def _resize_extension_canvas(self, event: tk.Event[tk.Misc]) -> None:
+        width = max(1, event.width)
+        if width != self._extension_canvas_width:
+            self._extension_canvas_width = width
+            self.extension_canvas.itemconfigure(self._extension_window_id, width=width)
+            self._apply_extension_wrap(width)
+
+    def _apply_extension_wrap(self, width: int) -> None:
+        if width <= 1:
+            return
+        wrap = max(self._px(180), width - self._px(64))
+        self.extension_sidebar_hint.configure(wraplength=wrap)
+        for label in self._extension_wrapped_labels:
+            try:
+                label.configure(wraplength=wrap)
+            except tk.TclError:
+                pass
+
+    def _initialize_sidebar_catalog(self) -> None:
+        self._sidebar_snapshot: dict[str, object] | None = None
+        self._sidebar_needs_render = True
+        self._sidebar_loading_shown = False
+        self._managed_service_widgets: dict[str, dict[str, object]] = {}
+        self._managed_service_startup_attempted: set[str] = set()
+        self._managed_service_startup_pending: bool | None = None
+        self._sidebar_catalog = SidebarCatalog(self._scan_sidebar_catalog)
+
+    def _scan_sidebar_catalog(self) -> dict[str, object]:
+        # This method runs only in the catalogue worker, never in Tk callbacks.
+        extensions = self.extension_registry.describe(include_action_schemas=False)
+        skills = self.skill_engine.describe(include_untrusted=True)
+        service_metadata: dict[str, dict[str, object]] = {}
+        for item in extensions.get("extensions", []):
+            extension_id = str(item.get("id", ""))
+            controller = self.managed_services.controller(extension_id)
+            if controller is not None:
+                service_metadata[extension_id] = {
+                    "config": controller.config(),
+                    "ui_spec": controller.ui_spec() if hasattr(controller, "ui_spec") else {},
+                }
+        return {"extensions": extensions, "skills": skills, "services": service_metadata}
+
+    def _request_sidebar_catalog(self, *, invalidate: bool = False) -> None:
+        if self._closing or self._shutdown_in_progress:
+            return
+        self._sidebar_catalog.request(invalidate=invalidate)
+
+    def _consume_sidebar_catalog(self) -> None:
+        result = self._sidebar_catalog.take_ready()
+        if result is None or self._closing:
+            return
+        if result.error:
+            self._log(f"Extensions / Skills 后台扫描失败：{result.error}")
+            return
+        if result.snapshot != self._sidebar_snapshot:
+            self._sidebar_snapshot = result.snapshot
+            self._sidebar_needs_render = True
         self._refresh_extension_sidebar()
-        self._refresh_managed_service_statuses_async()
+        pending = self._managed_service_startup_pending
+        if pending is not None:
+            self._managed_service_startup_pending = None
+            self._initialize_managed_services(final_pass=pending)
+        if self._sidebar_visible:
+            self._refresh_managed_service_statuses_async()
+
+    def _poll_sidebar_catalog(self) -> None:
+        if self._closing:
+            return
+        if self._sidebar_visible:
+            self._request_sidebar_catalog()
+        self.root.after(SIDEBAR_CATALOG_POLL_MS, self._poll_sidebar_catalog)
+
+    def _rescan_extensions(self) -> None:
+        self._request_sidebar_catalog(invalidate=True)
 
     def _toggle_extension_sidebar(self) -> None:
-        self._sidebar_visible = not self._sidebar_visible
-        if self._sidebar_visible:
-            self.extension_sidebar.grid()
-            self._refresh_managed_service_statuses_async()
-            self._set_widget_text(self.extension_toggle_button, "扩展与 Skills ◂")
-        else:
-            self.extension_sidebar.grid_remove()
-            self._set_widget_text(self.extension_toggle_button, "扩展与 Skills ▸")
-        self.root.after_idle(self._fit_window_to_content)
+        # Kept for the existing managed-service first-run route.
+        self._show_main_page(self._last_settings_page if self._sidebar_visible else "extensions")
 
     def _refresh_extension_sidebar(self) -> None:
-        if not hasattr(self, "extension_list_frame"):
+        if not hasattr(self, "extension_list_frame") or not self._sidebar_visible:
+            return
+        if self._sidebar_snapshot is None:
+            if not self._sidebar_loading_shown:
+                ttk.Label(
+                    self.extension_list_frame, text=self._t("正在后台扫描 Extensions 与 Skill Packs…"),
+                    style="Muted.TLabel", wraplength=self._px(EXTENSION_SIDEBAR_WRAP_WIDTH),
+                ).pack(fill="x", pady=(3, 6))
+                self._sidebar_loading_shown = True
+            return
+        if not self._sidebar_needs_render:
+            for extension_id in tuple(self.managed_service_status_labels):
+                self._update_managed_service_status_label(extension_id)
             return
         for child in self.extension_list_frame.winfo_children():
             child.destroy()
@@ -864,8 +962,9 @@ class FolderBridgeLauncher:
         self.managed_service_auto_vars = {}
         self.managed_service_parallel_vars = {}
         self.managed_service_status_labels = {}
+        self._managed_service_widgets = {}
         self._extension_wrapped_labels = []
-        description = self.extension_registry.describe()
+        description = self._sidebar_snapshot["extensions"]
         extensions = description.get("extensions", [])
         render_items: list[dict[str, object]] = []
         for section_index, (section_title, section_hint, section_items) in enumerate(extension_sidebar_sections(extensions)):
@@ -955,8 +1054,11 @@ class FolderBridgeLauncher:
             extension_action_buttons: ttk.Frame | None = None
             if controller is not None:
                 cached = self._managed_service_states.get(extension_id)
-                config = controller.config()
-                ui_spec = controller.ui_spec() if hasattr(controller, "ui_spec") else {}
+                metadata = self._sidebar_snapshot["services"].get(extension_id, {})
+                config = metadata.get("config")
+                ui_spec = metadata.get("ui_spec", {})
+                widgets = {"item": item, "config": config, "ui_spec": ui_spec}
+                self._managed_service_widgets[extension_id] = widgets
                 requires_install_root = bool(ui_spec.get("requires_install_root"))
                 install_root = str(getattr(config, "install_root", "") or "")
                 service_state = cached or {
@@ -1002,18 +1104,21 @@ class FolderBridgeLauncher:
                     wraplength=self._px(EXTENSION_SIDEBAR_WRAP_WIDTH),
                 )
                 path_label.pack(anchor="w", padx=(22, 0), pady=(2, 0))
+                widgets["path"] = path_label
                 self._extension_wrapped_labels.append(path_label)
 
                 detail = str(service_state.get("detail") or "")
+                detail_label = ttk.Label(
+                    card,
+                    text=detail,
+                    style="Muted.TLabel",
+                    wraplength=self._px(EXTENSION_SIDEBAR_WRAP_WIDTH),
+                )
+                widgets["detail"] = detail_label
+                widgets["detail_visible"] = bool(detail)
                 if detail:
-                    detail_label = ttk.Label(
-                        card,
-                        text=detail,
-                        style="Muted.TLabel",
-                        wraplength=self._px(EXTENSION_SIDEBAR_WRAP_WIDTH),
-                    )
                     detail_label.pack(anchor="w", padx=(22, 0), pady=(2, 0))
-                    self._extension_wrapped_labels.append(detail_label)
+                self._extension_wrapped_labels.append(detail_label)
 
                 service_controls = ttk.Frame(card, style="Card.TFrame")
                 service_controls.pack(fill="x", padx=(22, 0), pady=(4, 0))
@@ -1038,11 +1143,14 @@ class FolderBridgeLauncher:
 
                 if bool(ui_spec.get("show_connection_fields")):
                     fields = (
-                        ("Base URL", str(service_state.get("base_url") or ""), "Base URL 已复制。"),
-                        ("Model Name", str(service_state.get("model") or ""), "Model Name 已复制。"),
-                        ("本次临时 API Key", str(service_state.get("api_key") or ""), "本次临时 API Key 已复制。"),
+                        ("base_url", "Base URL", "Base URL 已复制。"),
+                        ("model", "Model Name", "Model Name 已复制。"),
+                        ("api_key", "本次临时 API Key", "本次临时 API Key 已复制。"),
                     )
-                    for field_name, field_value, field_notice in fields:
+                    connection_labels = {}
+                    widgets["connection_labels"] = connection_labels
+                    for field_key, field_name, field_notice in fields:
+                        field_value = str(service_state.get(field_key) or "")
                         row = ttk.Frame(service_controls, style="Card.TFrame")
                         row.pack(fill="x", pady=(4, 0))
                         value_label = ttk.Label(
@@ -1055,8 +1163,9 @@ class FolderBridgeLauncher:
                         ttk.Button(
                             row,
                             text="复制",
-                            command=lambda value=field_value, notice=field_notice: self._copy_text(value, notice) if value else None,
+                            command=lambda eid=extension_id, key=field_key, notice=field_notice: self._copy_managed_service_field(eid, key, notice),
                         ).pack(side="right", padx=(6, 0))
+                        connection_labels[field_key] = (field_name, value_label)
                         self._extension_wrapped_labels.append(value_label)
 
                 if bool(ui_spec.get("show_parallel_control")):
@@ -1065,11 +1174,14 @@ class FolderBridgeLauncher:
                     self.managed_service_parallel_vars[extension_id] = parallel_var
                     parallel_row = ttk.Frame(service_controls, style="Card.TFrame")
                     parallel_row.pack(fill="x", pady=(6, 0))
-                    ttk.Label(
+                    parallel_label = ttk.Label(
                         parallel_row,
                         text=f"并发：{int(service_state.get('active_requests') or 0)} / {parallel_value} active",
                         style="Muted.TLabel",
-                    ).pack(anchor="w")
+                    )
+                    parallel_label.pack(anchor="w")
+                    widgets["parallel_label"] = parallel_label
+                    widgets["parallel_value"] = parallel_value
                     slider = tk.Scale(
                         parallel_row,
                         from_=1,
@@ -1102,6 +1214,7 @@ class FolderBridgeLauncher:
                     command=lambda eid=extension_id: self._start_managed_service(eid),
                 )
                 start_button.pack(side="left")
+                widgets["start"] = start_button
                 restart_button: ttk.Button | None = None
                 if bool(ui_spec.get("supports_restart")):
                     restart_button = ttk.Button(
@@ -1110,12 +1223,14 @@ class FolderBridgeLauncher:
                         command=lambda eid=extension_id: self._restart_managed_service(eid),
                     )
                     restart_button.pack(side="left", padx=(6, 0))
+                    widgets["restart"] = restart_button
                 stop_button = ttk.Button(
                     service_primary_actions,
                     text="停止",
                     command=lambda eid=extension_id: self._stop_managed_service(eid),
                 )
                 stop_button.pack(side="left", padx=(6, 0))
+                widgets["stop"] = stop_button
                 service_bridge_actions = ttk.Frame(service_controls, style="Card.TFrame")
                 service_bridge_actions.pack(anchor="e", pady=(4, 0))
                 if bool(ui_spec.get("supports_open_status")):
@@ -1125,6 +1240,7 @@ class FolderBridgeLauncher:
                         command=lambda eid=extension_id: self._open_managed_service_status(eid),
                     )
                     open_status_button.pack(side="left")
+                    widgets["open_status"] = open_status_button
                     if busy or not online or not bool(service_state.get("version_match")):
                         open_status_button.configure(state="disabled")
                 if bool(ui_spec.get("supports_open_login")):
@@ -1134,6 +1250,7 @@ class FolderBridgeLauncher:
                         command=lambda eid=extension_id: self._open_managed_service_login(eid),
                     )
                     open_login_button.pack(side="left", padx=(6, 0))
+                    widgets["open_login"] = open_login_button
                     if busy or not online or not bool(service_state.get("api_key")):
                         open_login_button.configure(state="disabled")
                 if bool(ui_spec.get("supports_probe")):
@@ -1143,6 +1260,7 @@ class FolderBridgeLauncher:
                         command=lambda eid=extension_id: self._probe_managed_service(eid),
                     )
                     probe_button.pack(side="left", padx=(6, 0))
+                    widgets["probe"] = probe_button
                     if (
                         busy
                         or not bool(service_state.get("ready"))
@@ -1188,6 +1306,9 @@ class FolderBridgeLauncher:
             self._extension_wrapped_labels.append(error_label)
         self._render_skill_pack_section()
         self._localize_widget_tree(self.extension_list_frame)
+        self._sidebar_needs_render = False
+        self._sidebar_loading_shown = False
+        self._apply_extension_wrap(self.extension_canvas.winfo_width())
         self.root.after_idle(lambda: self.extension_canvas.configure(scrollregion=self.extension_canvas.bbox("all")))
 
     def _render_skill_pack_section(self) -> None:
@@ -1201,7 +1322,7 @@ class FolderBridgeLauncher:
         )
         skill_hint.pack(fill="x", pady=(0, 6))
         self._extension_wrapped_labels.append(skill_hint)
-        description = self.skill_engine.describe(include_untrusted=True)
+        description = self._sidebar_snapshot["skills"]
         packs = description.get("packs", [])
         if not packs:
             empty = ttk.Label(
@@ -1320,7 +1441,7 @@ class FolderBridgeLauncher:
             var.set(bool(item.get("enabled")))
             self._show_error(f"无法更新 Skill Pack：{exc}")
         finally:
-            self._refresh_extension_sidebar()
+            self._request_sidebar_catalog(invalidate=True)
 
     def _revoke_skill_pack(self, pack_id: str) -> None:
         if not self._ask_yesno(
@@ -1334,7 +1455,7 @@ class FolderBridgeLauncher:
         except (ToolError, OSError, ValueError) as exc:
             self._show_error(f"无法撤销 Skill Pack 批准：{exc}")
         finally:
-            self._refresh_extension_sidebar()
+            self._request_sidebar_catalog(invalidate=True)
 
     def _show_skill_pack_details(self, item: dict[str, object]) -> None:
         source = item.get("source") if isinstance(item.get("source"), dict) else {}
@@ -1419,17 +1540,83 @@ class FolderBridgeLauncher:
         return "服务：离线", "ServiceOffline.TLabel"
 
     def _update_managed_service_status_label(self, extension_id: str) -> None:
-        label = self.managed_service_status_labels.get(extension_id)
-        controller = self.managed_services.controller(extension_id)
-        state = self._managed_service_states.get(extension_id)
-        if label is None or controller is None or state is None:
+        if not self._sidebar_visible:
             return
-        text, style = self._managed_service_status_presentation(extension_id, state, controller.config())
+        label = self.managed_service_status_labels.get(extension_id)
+        widgets = self._managed_service_widgets.get(extension_id)
+        if label is None or widgets is None:
+            return
+        config = widgets["config"]
+        ui_spec = widgets["ui_spec"]
+        item = widgets["item"]
+        cached = self._managed_service_states.get(extension_id)
+        state = cached or {}
+        render_key = (
+            self._language, cached is not None, extension_id in self._managed_service_busy,
+            *(state.get(key) for key in (
+                "online", "owned", "external", "install_root", "auto_start", "display_state",
+                "ready", "active_requests", "max_parallel", "api_key", "installed_version",
+                "live_version", "installed_sha256", "version_match", "detail", "base_url", "model",
+            )),
+        )
+        if widgets.get("render_key") == render_key:
+            return
+        text, style = self._managed_service_status_presentation(extension_id, state, config, cached=cached is not None)
         try:
             self._set_widget_text(label, text)
             label.configure(style=style)
+            install_root = str(state.get("install_root") or getattr(config, "install_root", "") or "")
+            if ui_spec.get("select_directory"):
+                path_text = f"{ui_spec.get('service_name', '服务')}：{install_root or '未选择（首次需配置）'}"
+            else:
+                installed = str(state.get("installed_version") or item.get("version") or "unknown")
+                live = str(state.get("live_version") or "offline")
+                short_hash = str(state.get("installed_sha256") or item.get("sha256") or "")[:12]
+                path_text = f"版本：installed {installed} · live {live} · SHA {short_hash or 'unknown'}"
+            self._set_widget_text(widgets["path"], path_text)
+            detail = str(state.get("detail") or "")
+            self._set_widget_text(widgets["detail"], detail)
+            if bool(detail) != widgets["detail_visible"]:
+                if detail:
+                    widgets["detail"].pack(after=widgets["path"], anchor="w", padx=(22, 0), pady=(2, 0))
+                else:
+                    widgets["detail"].pack_forget()
+                widgets["detail_visible"] = bool(detail)
+            for key, (field_name, value_label) in widgets.get("connection_labels", {}).items():
+                self._set_widget_text(value_label, f"{field_name}：{state.get(key) or '—'}")
+            auto_var = self.managed_service_auto_vars.get(extension_id)
+            if auto_var is not None:
+                auto_var.set(bool(state.get("auto_start", getattr(config, "auto_start", False))))
+            if "parallel_label" in widgets:
+                parallel = int(state.get("max_parallel") or getattr(config, "max_parallel", 2))
+                self._set_widget_text(widgets["parallel_label"], f"并发：{int(state.get('active_requests') or 0)} / {parallel} active")
+                if parallel != widgets["parallel_value"]:
+                    self.managed_service_parallel_vars[extension_id].set(max(1, min(4, parallel)))
+                    widgets["parallel_value"] = parallel
+            busy = extension_id in self._managed_service_busy
+            online = bool(state.get("online"))
+            owned = bool(state.get("owned"))
+            disabled = {
+                "start": busy or online or owned or (bool(ui_spec.get("requires_install_root")) and not install_root) or not item.get("loaded"),
+                "restart": busy or bool(state.get("external")) or not item.get("loaded"),
+                "stop": busy or not owned,
+                "open_status": busy or not online or not state.get("version_match"),
+                "open_login": busy or not online or not state.get("api_key"),
+                "probe": busy or not state.get("ready") or not state.get("version_match") or not state.get("api_key"),
+            }
+            for action, inactive in disabled.items():
+                button = widgets.get(action)
+                if button is not None:
+                    button.configure(state="disabled" if inactive else "normal")
+            widgets["render_key"] = render_key
         except tk.TclError:
             self.managed_service_status_labels.pop(extension_id, None)
+            self._managed_service_widgets.pop(extension_id, None)
+
+    def _copy_managed_service_field(self, extension_id: str, key: str, notice: str) -> None:
+        value = str(self._managed_service_states.get(extension_id, {}).get(key) or "")
+        if value:
+            self._copy_text(value, notice)
 
     def _toggle_extension_enabled(self, extension_id: str) -> None:
         var = self.extension_vars.get(extension_id)
@@ -1466,7 +1653,7 @@ class FolderBridgeLauncher:
             var.set(False)
             self._show_error(f"无法更新扩展授权：{exc}")
         finally:
-            self._refresh_extension_sidebar()
+            self._request_sidebar_catalog(invalidate=True)
 
     def _revoke_extension(self, extension_id: str) -> None:
         try:
@@ -1488,7 +1675,7 @@ class FolderBridgeLauncher:
         except OSError as exc:
             self._show_error(f"无法撤销扩展批准：{exc}")
         finally:
-            self._refresh_extension_sidebar()
+            self._request_sidebar_catalog(invalidate=True)
 
     def _show_extension_details(self, extension_id: str) -> None:
         try:
@@ -1574,14 +1761,18 @@ class FolderBridgeLauncher:
             self._show_error(f"无法打开 Extension 目录：{exc}")
 
     def _loaded_extension_ids(self) -> tuple[str, ...]:
-        description = self.extension_registry.describe()
+        # Display / polling membership only; service starts revalidate on disk.
+        description = (self._sidebar_snapshot or {}).get("extensions", {})
         return tuple(str(item["id"]) for item in description.get("extensions", []) if item.get("loaded"))
 
     def _initialize_managed_services(self, *, final_pass: bool = True) -> None:
-        if self._closing:
+        if self._closing or self._shutdown_in_progress:
             return
-        loaded = set(self._loaded_extension_ids())
-        description = self.extension_registry.describe()
+        if self._sidebar_snapshot is None:
+            self._managed_service_startup_pending = bool(self._managed_service_startup_pending or final_pass)
+            self._request_sidebar_catalog()
+            return
+        description = self._sidebar_snapshot["extensions"]
         managed_items = [
             item
             for item in description.get("extensions", [])
@@ -1592,7 +1783,7 @@ class FolderBridgeLauncher:
             controller = self.managed_services.controller(extension_id)
             if controller is None:
                 continue
-            if extension_id not in loaded:
+            if not item.get("loaded"):
                 if final_pass and extension_id not in self._managed_service_startup_logged:
                     self._managed_service_startup_logged.add(extension_id)
                     self._log(
@@ -1600,8 +1791,9 @@ class FolderBridgeLauncher:
                         "请确认已批准并启用该 Extension。"
                     )
                 continue
-            config = controller.config()
-            ui_spec = controller.ui_spec() if hasattr(controller, "ui_spec") else {}
+            metadata = self._sidebar_snapshot["services"].get(extension_id, {})
+            config = metadata.get("config")
+            ui_spec = metadata.get("ui_spec", {})
             install_root = str(getattr(config, "install_root", "") or "")
             requires_install_root = bool(ui_spec.get("requires_install_root"))
             if extension_id not in self._managed_service_startup_logged:
@@ -1613,6 +1805,7 @@ class FolderBridgeLauncher:
                 else:
                     resource = f" · {install_root}" if install_root else ""
                     self._log(f"托管服务自动启动检查：{extension_id}{resource} · 正在检查/启动…")
+            self._managed_service_startup_attempted.add(extension_id)
             self._ensure_managed_service_async(extension_id)
 
     def _refresh_managed_service_statuses_async(self) -> None:
@@ -1653,7 +1846,7 @@ class FolderBridgeLauncher:
 
     def _run_managed_service_action(self, extension_id: str, action: str) -> None:
         controller = self.managed_services.controller(extension_id)
-        if controller is None or self._closing:
+        if controller is None or self._closing or self._shutdown_in_progress:
             return
         if extension_id in self._managed_service_busy:
             return
@@ -1668,6 +1861,15 @@ class FolderBridgeLauncher:
 
         def work() -> None:
             try:
+                if action in {"ensure", "start", "restart"}:
+                    # UI snapshots may be stale. A fresh exact-tree hash and
+                    # approval check remains mandatory before any service launch.
+                    record = self.extension_registry.get(extension_id)
+                    trust = self.extension_registry.trust_store.status(record)
+                    if not trust["trusted"] or not trust["enabled"]:
+                        raise ManagedServiceError("Extension 当前文件尚未批准或已停用；请重新扫描并核对 exact hash。")
+                    if self._shutdown_in_progress or self._closing:
+                        return
                 if action == "ensure":
                     state = controller.ensure_auto_started()
                 elif action == "status":
@@ -1689,7 +1891,7 @@ class FolderBridgeLauncher:
                 self._queue_event("managed-service-state", (extension_id, action, state))
                 if action == "ensure" and state.get("reason") == "path-required":
                     self._queue_event("managed-service-path-required", extension_id)
-            except (ManagedServiceError, OSError, ValueError) as exc:
+            except (ManagedServiceError, ToolError, OSError, ValueError) as exc:
                 self._queue_event("managed-service-error", (extension_id, str(exc)))
             finally:
                 self._queue_event("managed-service-probe-idle" if is_probe else "managed-service-idle", extension_id)
@@ -1820,134 +2022,102 @@ class FolderBridgeLauncher:
         ).start()
 
     def _build_overview(self, parent: ttk.Frame) -> ttk.Frame:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=16)
-        card.columnconfigure(1, weight=1)
+        card = self._overview_card = ttk.Frame(parent, style="Card.TFrame", padding=self._px(10))
+        card.columnconfigure(1, weight=2)
+        card.columnconfigure(2, weight=1)
         card.columnconfigure(3, weight=1)
-
         dot_size = self._px(18)
         self.status_dot = tk.Canvas(card, width=dot_size, height=dot_size, bg="#ffffff", highlightthickness=0)
-        self.status_dot.grid(row=0, column=0, rowspan=2, sticky="nw", padx=(0, 9), pady=(2, 0))
+        self.status_dot.grid(row=0, column=0, sticky="w", padx=(0, self._px(9)), pady=(self._px(2), 0))
         inset = self._px(2)
         self.status_dot_id = self.status_dot.create_oval(
-            inset,
-            inset,
-            dot_size - inset,
-            dot_size - inset,
-            fill="#98a2b3",
-            outline="",
-        )
-        ttk.Label(card, textvariable=self.connection_text, style="CardTitle.TLabel").grid(row=0, column=1, sticky="w")
-        ttk.Label(card, textvariable=self.connection_detail, style="Muted.TLabel").grid(row=1, column=1, sticky="w")
-
-        divider = ttk.Separator(card, orient="vertical")
-        divider.grid(row=0, column=2, rowspan=2, sticky="ns", padx=18)
-        ttk.Label(card, text="当前权限", style="Muted.TLabel").grid(row=0, column=3, sticky="w")
-        ttk.Label(card, textvariable=self.access_status, style="Status.TLabel").grid(row=1, column=3, sticky="w")
-
-        ttk.Label(card, text="工作区", style="Muted.TLabel").grid(row=0, column=4, sticky="w", padx=(24, 0))
-        ttk.Label(card, textvariable=self.workspace_status, style="Status.TLabel").grid(row=1, column=4, sticky="w", padx=(24, 0))
+            inset, inset, dot_size - inset, dot_size - inset, fill="#98a2b3", outline="")
+        self._overview_connection = ttk.Label(card, textvariable=self.connection_text, style="CardTitle.TLabel")
+        self._overview_connection.grid(row=0, column=1, sticky="w")
+        self._overview_access = ttk.Label(card, textvariable=self.access_status, style="Status.TLabel")
+        self._overview_access.grid(row=0, column=2, sticky="w", padx=(8, 8))
+        self._overview_workspace = ttk.Label(card, textvariable=self.workspace_status, style="Status.TLabel")
+        self._overview_workspace.grid(row=0, column=3, sticky="e")
+        self._overview_detail = ttk.Label(card, textvariable=self.connection_detail, style="Muted.TLabel")
+        self._overview_detail.grid(row=1, column=1, columnspan=3, sticky="w", pady=(3, 0))
+        card.bind("<Configure>", self._resize_overview, add="+")
         return card
 
-    def _build_local_settings(self, parent: ttk.Frame) -> ttk.Frame:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=16)
-        card.columnconfigure(1, weight=1)
-        ttk.Label(card, text="1  选择本地工作区", style="CardTitle.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(
-            card,
-            text="每个目录保持独立安全边界；链接、凭据和常见依赖目录会被拦截，重复或父子重叠目录不能同时添加。",
-            style="Body.TLabel",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(3, 12))
+    def _resize_overview(self, _event=None) -> None:
+        width = self._overview_card.winfo_width()
+        if width <= 1:
+            return
+        logical_width = max(1, width - self._px(52))
+        values = (max(self._px(120), int(logical_width * 0.44)),
+                  max(self._px(95), int(logical_width * 0.27)),
+                  max(self._px(90), int(logical_width * 0.25)),
+                  logical_width)
+        for label, value in zip((self._overview_connection, self._overview_access,
+                                 self._overview_workspace, self._overview_detail), values):
+            if str(label.cget("wraplength")) != str(value):
+                label.configure(wraplength=value)
 
-        ttk.Label(card, text="文件夹列表", style="Field.TLabel").grid(row=2, column=0, sticky="nw", padx=(0, 10))
+    def _build_local_settings(self, parent: ttk.Frame) -> ttk.Frame:
+        card = ttk.Frame(parent, style="Card.TFrame", padding=self._px(12))
+        card.columnconfigure(0, weight=1)
+        ttk.Label(card, text="允许访问的工作区", style="CardTitle.TLabel").grid(row=0, column=0, sticky="w")
+        self._wrap_label(ttk.Label(card, text="每个目录保持独立安全边界；链接、凭据、常见依赖目录和重叠目录均受限制。",
+                                  style="Muted.TLabel")).grid(row=1, column=0, sticky="w", pady=(3, 6))
+        workspace_buttons = ttk.Frame(card, style="Card.TFrame")
+        workspace_buttons.grid(row=2, column=0, sticky="ew", pady=(0, 5))
+        self.add_workspace_button = ttk.Button(workspace_buttons, text="添加文件夹…", command=self._add_workspace)
+        self.add_workspace_button.pack(side="left")
+        self.remove_workspace_button = ttk.Button(workspace_buttons, text="移除选中", command=self._remove_workspaces)
+        self.remove_workspace_button.pack(side="left", padx=(6, 0))
+        self.node_task_register_button = ttk.Button(workspace_buttons, text="注册 Node 任务…", command=self._register_node_task)
+        self.node_task_register_button.pack(side="right")
+
         workspace_list = ttk.Frame(card, style="Card.TFrame")
-        workspace_list.grid(row=2, column=1, sticky="ew")
+        workspace_list.grid(row=3, column=0, sticky="ew")
         workspace_list.columnconfigure(0, weight=1)
-        self.workspace_tree = ttk.Treeview(
-            workspace_list,
-            columns=("path", "workspace_id"),
-            show="headings",
-            height=3,
-            selectmode="extended",
-            style="Workspace.Treeview",
-        )
+        self.workspace_tree = ttk.Treeview(workspace_list, columns=("path", "workspace_id"),
+            show="headings", height=5, selectmode="extended", style="Workspace.Treeview")
         self.workspace_tree.heading("path", text=f"已允许的本地目录（最多 {MAX_WORKSPACES} 个）", anchor="w")
         self.workspace_tree.heading("workspace_id", text="Workspace ID", anchor="w")
-        self.workspace_tree.column("path", anchor="w", stretch=True)
+        self.workspace_tree.column("path", anchor="w", stretch=True, width=self._px(420), minwidth=self._px(180))
         self.workspace_tree.column("workspace_id", anchor="w", stretch=False, width=self._px(115))
         self.workspace_tree.grid(row=0, column=0, sticky="ew")
         workspace_scroll = ttk.Scrollbar(workspace_list, orient="vertical", command=self.workspace_tree.yview)
         workspace_scroll.grid(row=0, column=1, sticky="ns")
-        self.workspace_tree.configure(yscrollcommand=workspace_scroll.set)
-        workspace_buttons = ttk.Frame(card, style="Card.TFrame")
-        workspace_buttons.grid(row=2, column=2, sticky="ns", padx=(8, 0))
-        self.add_workspace_button = ttk.Button(workspace_buttons, text="添加文件夹…", command=self._add_workspace)
-        self.add_workspace_button.pack(fill="x")
-        self.remove_workspace_button = ttk.Button(workspace_buttons, text="移除选中", command=self._remove_workspaces)
-        self.remove_workspace_button.pack(fill="x", pady=(8, 0))
+        horizontal = ttk.Scrollbar(workspace_list, orient="horizontal", command=self.workspace_tree.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.workspace_tree.configure(yscrollcommand=workspace_scroll.set, xscrollcommand=horizontal.set)
         self._render_workspace_tree()
 
-        ttk.Label(card, text="权限", style="Field.TLabel").grid(row=3, column=0, sticky="nw", pady=(13, 0))
         mode_frame = ttk.Frame(card, style="Card.TFrame")
-        mode_frame.grid(row=3, column=1, columnspan=2, sticky="w", pady=(10, 0))
-        self.read_only_radio = ttk.Radiobutton(
-            mode_frame,
-            text="只读（推荐）",
-            value="read_only",
-            variable=self.access_var,
-        )
+        mode_frame.grid(row=4, column=0, sticky="ew", pady=(9, 3))
+        ttk.Label(mode_frame, text="权限", style="Field.TLabel").pack(side="left", padx=(0, 12))
+        self.read_only_radio = ttk.Radiobutton(mode_frame, text="只读（推荐）", value="read_only", variable=self.access_var)
         self.read_only_radio.pack(side="left")
-        self.read_write_radio = ttk.Radiobutton(
-            mode_frame,
-            text="读写（作用于列表全部目录；修改前仍需 ChatGPT 确认）",
-            value="read_write",
-            variable=self.access_var,
-        )
-        self.read_write_radio.pack(side="left", padx=(18, 0))
+        self.read_write_radio = ttk.Radiobutton(mode_frame, text="读写（全部工作区）", value="read_write", variable=self.access_var)
+        self.read_write_radio.pack(side="left", padx=(12, 0))
+        ttk.Separator(card, orient="horizontal").grid(row=5, column=0, sticky="ew", pady=(5, 7))
 
-        ttk.Label(card, text="全局预授权", style="Field.TLabel").grid(row=4, column=0, sticky="nw", pady=(13, 0))
-        capability_frame = ttk.Frame(card, style="Card.TFrame")
-        capability_frame.grid(row=4, column=1, columnspan=2, sticky="w", pady=(9, 0))
-        capability_toolbar = ttk.Frame(capability_frame, style="Card.TFrame")
-        capability_toolbar.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 5))
-        self.capability_select_all_button = ttk.Button(
-            capability_toolbar,
-            text="全选",
-            style="Compact.TButton",
-            command=lambda: self._set_all_capabilities(True),
-        )
-        self.capability_select_all_button.pack(side="left")
-        self.capability_clear_button = ttk.Button(
-            capability_toolbar,
-            text="清空",
-            style="Compact.TButton",
-            command=lambda: self._set_all_capabilities(False),
-        )
+        capability_toolbar = ttk.Frame(card, style="Card.TFrame")
+        capability_toolbar.grid(row=6, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(capability_toolbar, text="全局预授权", style="Field.TLabel").pack(side="left")
+        self.capability_select_all_button = ttk.Button(capability_toolbar, text="全选", style="Compact.TButton",
+            command=lambda: self._set_all_capabilities(True))
+        self.capability_select_all_button.pack(side="left", padx=(12, 0))
+        self.capability_clear_button = ttk.Button(capability_toolbar, text="清空", style="Compact.TButton",
+            command=lambda: self._set_all_capabilities(False))
         self.capability_clear_button.pack(side="left", padx=(6, 0))
+        capability_frame = ttk.Frame(card, style="Card.TFrame")
+        capability_frame.grid(row=7, column=0, sticky="ew")
         self.capability_checks: list[ttk.Checkbutton] = []
         for index, name in enumerate(CAPABILITY_NAMES):
-            check = ttk.Checkbutton(
-                capability_frame,
-                text=CAPABILITY_LABELS[name],
-                variable=self.capability_vars[name],
-            )
-            check.grid(row=1 + index // 3, column=index % 3, sticky="w", padx=(0, 18), pady=(0, 4))
+            check = ttk.Checkbutton(capability_frame, text=CAPABILITY_LABELS[name], variable=self.capability_vars[name])
+            check.grid(row=index // 3, column=index % 3, sticky="w", padx=(0, 12), pady=(0, 2))
             self.capability_checks.append(check)
-        ttk.Label(
-            capability_frame,
-            text="一次启用后适用于以后加入的所有工作区；构建/封装会执行项目代码，GitHub 推送仅允许 HTTPS origin 的当前分支且禁止 force。插件授权在右侧 Extensions 侧栏单独管理。",
-            style="Muted.TLabel",
-        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(2, 0))
-
-        self.tasks_check = ttk.Checkbutton(
-            card,
-            text="高级：允许每个工作区单独 hash 批准的自定义任务（默认关闭）",
-            variable=self.allow_tasks_var,
-        )
-        self.tasks_check.grid(row=5, column=1, columnspan=2, sticky="w", pady=(9, 0))
-        self.node_task_register_button = ttk.Button(
-            card, text="注册 Node 任务…", command=self._register_node_task,
-        )
-        self.node_task_register_button.grid(row=6, column=1, sticky="w", pady=(8, 0))
+        self._wrap_label(ttk.Label(card, text="授权适用于当前及以后添加的工作区。构建/封装会执行项目代码；GitHub 只允许 HTTPS origin 当前分支且禁止 force。插件权限在扩展页管理。",
+                                  style="Muted.TLabel")).grid(row=8, column=0, sticky="w", pady=(3, 7))
+        self.tasks_check = ttk.Checkbutton(card, text="允许已单独批准的自定义任务（高级）", variable=self.allow_tasks_var)
+        self.tasks_check.grid(row=9, column=0, sticky="w")
         return card
 
     def _build_dpi_entry(
@@ -1984,74 +2154,46 @@ class FolderBridgeLauncher:
         return entry
 
     def _build_tunnel_settings(self, parent: ttk.Frame) -> ttk.Frame:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=16)
+        card = ttk.Frame(parent, style="Card.TFrame", padding=self._px(12))
         card.columnconfigure(1, weight=1)
-        ttk.Label(card, text="2  OpenAI Secure MCP Tunnel", style="CardTitle.TLabel").grid(row=0, column=0, columnspan=4, sticky="w")
-        ttk.Label(
-            card,
-            text="只建立到 OpenAI 的出站 HTTPS 连接，本机不开放公网端口。API Key 只存在于本次内存。",
-            style="Body.TLabel",
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(3, 12))
+        ttk.Label(card, text="OpenAI Secure MCP Tunnel", style="CardTitle.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        self.copy_button = ttk.Button(card, text="复制本地 MCP 命令", command=self._copy_mcp_command)
+        self.copy_button.grid(row=0, column=2, sticky="e")
+        self._wrap_label(ttk.Label(card, text="只建立到 OpenAI 的出站 HTTPS 连接，本机不开放公网端口。API Key 只存在于本次内存。",
+                                  style="Muted.TLabel")).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 13))
 
         ttk.Label(card, text="tunnel-client", style="Field.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 10))
-        self.client_entry = self._build_dpi_entry(card, textvariable=self.tunnel_client_var)
-        self.client_entry.grid(
-            row=2,
-            column=1,
-            columnspan=2,
-            sticky="ew",
-            ipadx=self._px(6),
-            ipady=self._px(5),
-        )
+        self.client_entry = self._build_dpi_entry(card, textvariable=self.tunnel_client_var, width=1)
+        self.client_entry.grid(row=2, column=1, sticky="ew", ipadx=self._px(6), ipady=self._px(5))
         self.browse_client_button = ttk.Button(card, text="选择…", command=self._browse_tunnel_client)
-        self.browse_client_button.grid(row=2, column=3, padx=(8, 0))
-        ttk.Label(card, textvariable=self.client_status, style="Muted.TLabel").grid(row=3, column=1, columnspan=3, sticky="w", pady=(3, 0))
+        self.browse_client_button.grid(row=2, column=2, sticky="e", padx=(8, 0))
+        self._wrap_label(ttk.Label(card, textvariable=self.client_status, style="Muted.TLabel"), 150).grid(
+            row=3, column=1, columnspan=2, sticky="w", pady=(3, 0))
 
         ttk.Label(card, text="Profile", style="Field.TLabel").grid(row=4, column=0, sticky="w", pady=(10, 0))
         self.profile_entry = self._build_dpi_entry(card, textvariable=self.profile_var, width=22)
-        self.profile_entry.grid(
-            row=4,
-            column=1,
-            sticky="w",
-            pady=(10, 0),
-            ipadx=self._px(6),
-            ipady=self._px(5),
-        )
-        ttk.Label(card, text="Tunnel ID", style="Field.TLabel").grid(row=4, column=2, sticky="e", padx=(16, 8), pady=(10, 0))
-        self.tunnel_entry = self._build_dpi_entry(card, textvariable=self.tunnel_id_var)
-        self.tunnel_entry.grid(
-            row=4,
-            column=3,
-            sticky="ew",
-            pady=(10, 0),
-            ipadx=self._px(6),
-            ipady=self._px(5),
-        )
+        self.profile_entry.grid(row=4, column=1, sticky="w", pady=(10, 0), ipadx=self._px(6), ipady=self._px(5))
+        ttk.Label(card, text="Tunnel ID", style="Field.TLabel").grid(row=5, column=0, sticky="w", pady=(10, 0))
+        self.tunnel_entry = self._build_dpi_entry(card, textvariable=self.tunnel_id_var, width=1)
+        self.tunnel_entry.grid(row=5, column=1, columnspan=2, sticky="ew", pady=(10, 0), ipadx=self._px(6), ipady=self._px(5))
 
-        ttk.Label(card, text="Runtime API Key", style="Field.TLabel").grid(row=5, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(card, text="Runtime API Key", style="Field.TLabel").grid(row=6, column=0, sticky="w", pady=(10, 0))
         key_frame = ttk.Frame(card, style="Card.TFrame")
-        key_frame.grid(row=5, column=1, columnspan=3, sticky="ew", pady=(10, 0))
+        key_frame.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(10, 0))
         key_frame.columnconfigure(0, weight=1)
-        self.key_entry = self._build_dpi_entry(key_frame, textvariable=self.api_key_var, show="●")
+        self.key_entry = self._build_dpi_entry(key_frame, textvariable=self.api_key_var, width=1, show="●")
         self.key_entry.bind("<FocusOut>", lambda _event: self._normalize_runtime_api_key_field(), add="+")
-        self.key_entry.grid(
-            row=0,
-            column=0,
-            sticky="ew",
-            ipadx=self._px(6),
-            ipady=self._px(5),
-        )
-        self.show_key_check = ttk.Checkbutton(
-            key_frame,
-            text="显示",
-            variable=self.show_key_var,
-            command=self._toggle_key_visibility,
-        )
+        self.key_entry.grid(row=0, column=0, sticky="ew", ipadx=self._px(6), ipady=self._px(5))
+        self.show_key_check = ttk.Checkbutton(key_frame, text="显示", variable=self.show_key_var, command=self._toggle_key_visibility)
         self.show_key_check.grid(row=0, column=1, padx=(8, 0))
-        ttk.Label(card, textvariable=self.key_hint, style="Muted.TLabel").grid(row=6, column=1, columnspan=3, sticky="w", pady=(3, 0))
-
-        ttk.Label(card, text="配置状态", style="Field.TLabel").grid(row=7, column=0, sticky="w", pady=(10, 0))
-        ttk.Label(card, textvariable=self.config_status, style="Body.TLabel").grid(row=7, column=1, columnspan=3, sticky="w", pady=(10, 0))
+        self._wrap_label(ttk.Label(card, textvariable=self.key_hint, style="Muted.TLabel"), 150).grid(
+            row=7, column=1, columnspan=2, sticky="w", pady=(3, 0))
+        ttk.Separator(card, orient="horizontal").grid(row=8, column=0, columnspan=3, sticky="ew", pady=(14, 10))
+        ttk.Label(card, text="配置状态", style="Field.TLabel").grid(row=9, column=0, sticky="w")
+        self._wrap_label(ttk.Label(card, textvariable=self.config_status, style="Body.TLabel"), 150).grid(
+            row=9, column=1, columnspan=2, sticky="w")
+        ttk.Button(card, text="官方文档", command=lambda: webbrowser.open(DOCS_URL)).grid(
+            row=10, column=0, sticky="w", pady=(10, 0))
         return card
 
     def _build_log(self, parent: ttk.Frame) -> ttk.Frame:
@@ -2063,10 +2205,12 @@ class FolderBridgeLauncher:
         bar.columnconfigure(0, weight=1)
         self.log_header_bar = bar
         ttk.Label(bar, text="运行日志", style="CardTitle.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Button(bar, text="清空", command=self._clear_log).grid(row=0, column=1, sticky="e")
+        self.export_flight_button = ttk.Button(bar, text="导出最近15min飞行日志", command=self._export_recent_flight_log)
+        self.export_flight_button.grid(row=0, column=1, sticky="e", padx=(0, 6))
+        ttk.Button(bar, text="清空", command=self._clear_log).grid(row=0, column=2, sticky="e")
         self.log = scrolledtext.ScrolledText(
             card,
-            height=8,
+            height=4,
             wrap="word",
             borderwidth=0,
             background="#101827",
@@ -2112,34 +2256,21 @@ class FolderBridgeLauncher:
 
     def _build_actions(self, parent: ttk.Frame) -> ttk.Frame:
         frame = ttk.Frame(parent, style="Page.TFrame")
-        frame.columnconfigure(5, weight=1)
-        self.copy_button = ttk.Button(frame, text="复制本地 MCP 命令", command=self._copy_mcp_command)
-        self.copy_button.grid(row=0, column=0, padx=(0, 8))
+        frame.columnconfigure(2, weight=1)
         self.apply_button = ttk.Button(frame, text="应用配置", command=self._apply_config)
-        self.apply_button.grid(row=0, column=1, padx=(0, 8))
+        self.apply_button.grid(row=0, column=0, padx=(0, 6))
         self.doctor_button = ttk.Button(frame, text="诊断", command=self._diagnose)
-        self.doctor_button.grid(row=0, column=2, padx=(0, 8))
-        ttk.Button(frame, text="官方文档", command=lambda: webbrowser.open(DOCS_URL)).grid(row=0, column=3)
-        self.export_flight_button = ttk.Button(frame, text="导出最近15min飞行日志", command=self._export_recent_flight_log)
-        self.export_flight_button.grid(row=0, column=4, padx=(8, 0))
+        self.doctor_button.grid(row=0, column=1, padx=(0, 6))
         self.exit_button = ttk.Button(frame, text="退出", command=self._exit_application)
-        self.exit_button.grid(row=0, column=6, sticky="e", padx=(0, 8))
+        self.exit_button.grid(row=0, column=3, sticky="e", padx=(0, 8))
         self.start_button = tk.Button(
-            frame,
-            text="启动连接",
-            command=self._toggle_connection,
-            bg="#2563eb",
-            fg="#ffffff",
-            activebackground="#1d4ed8",
-            activeforeground="#ffffff",
-            disabledforeground="#dbe6ff",
-            relief="flat",
-            cursor="hand2",
-            font=self._font("primary_button"),
-            padx=self._px(24),
-            pady=self._px(9),
+            frame, text="启动连接", command=self._toggle_connection,
+            bg="#2563eb", fg="#ffffff", activebackground="#1d4ed8",
+            activeforeground="#ffffff", disabledforeground="#dbe6ff",
+            relief="flat", cursor="hand2", font=self._font("primary_button"),
+            padx=self._px(24), pady=self._px(9),
         )
-        self.start_button.grid(row=0, column=7, sticky="e")
+        self.start_button.grid(row=0, column=4, sticky="e")
         return frame
 
     def _set_all_capabilities(self, enabled: bool) -> None:
@@ -2436,6 +2567,7 @@ class FolderBridgeLauncher:
             return
 
         self._active_secret = env.get("CONTROL_PLANE_API_KEY", "")
+        self._process_poll_epoch += 1
         needs_init = fingerprint != settings.configured_fingerprint
         self._set_busy(True)
         self._set_connection_state("starting")
@@ -2464,6 +2596,7 @@ class FolderBridgeLauncher:
         threading.Thread(target=work, name="folderbridge-start", daemon=True).start()
 
     def _stop_connection(self) -> None:
+        self._process_poll_epoch += 1
         self._set_busy(True, allow_stop=False)
         self.connection_detail.set("正在安全停止本地进程…")
         self._log("正在停止 Tunnel 连接…")
@@ -2692,7 +2825,7 @@ class FolderBridgeLauncher:
                 f"1. 文件夹列表：逐个添加明确的工作区，最多 {MAX_WORKSPACES} 个；重复或父子重叠目录会被拒绝。全局权限首次使用保持“只读（推荐）”。",
                 "2. tunnel-client：只选择完整包中准确名为 tunnel-client.exe 的主程序；不要选 tunnel-client-runtime-*。Profile 保持 folderbridge 即可。",
                 "3. Tunnel ID：粘贴 Platform 中 tunnel_ 开头的 ID；Runtime API Key：粘贴控制面 Key（仅留内存，不保存）。",
-                "4. 按需勾选一次“全局预授权”（测试/构建/EXE/APK/发布同步/GitHub），以后所有工作区继承；插件授权与本地 ComfyUI 在右侧 Extensions 单独管理。“高级：自定义任务”通常保持关闭。点击“启动连接”，等待顶部状态变成“运行中”。",
+                "4. 按需勾选一次“全局预授权”（测试/构建/EXE/APK/发布同步/GitHub），以后所有工作区继承；插件授权与本地 ComfyUI 在扩展与 Skills 页单独管理。“高级：自定义任务”通常保持关闭。点击“启动连接”，等待顶部状态变成“运行中”。",
                 "5. 使用期间必须保持 FolderBridge 运行；若失败，点“诊断”并查看脱敏日志。",
             ),
             wrap,
@@ -2813,7 +2946,7 @@ class FolderBridgeLauncher:
                 "3. 需要适配项目时使用 workspace_adapter.mode=dynamic + detect.any_of/all_of。FolderBridge 每次调用都会重新检测，禁止靠安装时向每个工作区注入 .folderbridge.json task。",
                 "4. 插件代码在独立子进程中运行，环境清理、超时和输出都有边界；这能隔离崩溃，但不是完整 OS 沙箱。不可信插件请放 VM/容器。",
                 "5. 公开 action 要保持小而固定：不要把几十个测试、多阶段流水线或 run-all / verification-suite 之类总入口塞进一次前台调用。需要编排时拆成固定语义动作，由客户端按顺序调用；可额外提供只返回顺序的 verification-plan。",
-                "6. 右侧 Extensions 侧栏默认折叠；把插件放入用户插件目录后点“重新扫描”，勾选时会显示 hash 与权限并请求一次批准。之后可热加载/停用，无需重建 Connector。",
+                "6. 打开“扩展与 Skills”页；把插件放入用户插件目录后点“重新扫描”，勾选时会显示 hash 与权限并请求一次批准。之后可热加载/停用，无需重建 Connector。",
                 "7. 下方“复制给 LLM 的插件开发指令”包含完整 ABI 速查，并要求 LLM 在资料不足时主动向用户索取/要求上传必要的 API 文档、脚本、workflow、示例文件或项目结构。",
             ),
             wrap,
@@ -3104,155 +3237,264 @@ class FolderBridgeLauncher:
         self._queue_event("log", safe)
 
     def _queue_event(self, kind: str, payload: object) -> None:
+        if self._closing:
+            return
         if kind == "log":
             payload = redact_text(str(payload), (self._active_secret,))
-        try:
-            self.events.put_nowait((kind, payload))
-        except queue.Full:
-            if not self._log_drop_reported:
-                self._log_drop_reported = True
-                self.flight_recorder.record("launcher.event_queue_full", severity="warning", queue_maxsize=1000)
-                try:
-                    self.events.get_nowait()
-                    self.events.put_nowait(("log", "日志过多，已丢弃部分旧输出。"))
-                except (queue.Empty, queue.Full):
-                    pass
+            try:
+                self._log_events.put_nowait((kind, payload))
+            except queue.Full:
+                if not self._log_drop_reported:
+                    self._log_drop_reported = True
+                    self._queue_event("log-overflow", None)
+            return
+        if threading.get_ident() == self._ui_thread_id:
+            # Current producers are workers. Keep any future UI caller nonblocking;
+            # retry the same acknowledgement after the normal drain gets a turn.
+            try:
+                self.events.put_nowait((kind, payload))
+            except queue.Full:
+                self.root.after(10, lambda: self._queue_event(kind, payload))
+            return
+        while not self._closing:
+            try:
+                self.events.put((kind, payload), timeout=0.1)
+                return
+            except queue.Full:
+                # Only background producers wait; shutdown can always release them.
+                continue
 
     def _drain_events(self) -> None:
         if self._closing:
             return
-        for _ in range(100):
+        deadline = time.monotonic() + EVENT_DRAIN_SECONDS
+        self._log_batch = []
+        self._log_batch_chars = 0
+        try:
+            self._consume_sidebar_catalog()
+            for _ in range(EVENT_DRAIN_MAX_EVENTS):
+                if time.monotonic() >= deadline or self._log_batch_chars >= EVENT_DRAIN_MAX_LOG_CHARS:
+                    break
+                try:
+                    kind, payload = self.events.get_nowait()
+                except queue.Empty:
+                    try:
+                        kind, payload = self._log_events.get_nowait()
+                    except queue.Empty:
+                        break
+                self._handle_event(kind, payload)
+                if self._closing:
+                    break
+        finally:
+            pending = self._log_batch
+            self._log_batch = None
+            self._log_batch_chars = 0
             try:
-                kind, payload = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if kind == "log":
-                self._log(str(payload))
-            elif kind == "configured":
-                self.settings.configured_fingerprint = str(payload)
-                self.store.save(self.settings)
-                self._refresh_status_cards()
-            elif kind == "started":
-                self._last_exit_reported = None
-                self._set_connection_state("unknown", int(payload))
-                self._log(f"Tunnel 已启动（PID {payload}）。进程存活不等于端到端健康；正在等待结构化健康证据。")
-            elif kind == "stopped":
-                self._active_secret = ""
-                self.api_key_var.set("")
-                self._set_connection_state("stopped")
-                self._log(f"连接已停止（退出码 {payload}）。")
-            elif kind == "error":
-                self._set_connection_state("error")
-                self._show_error(redact_text(str(payload), (self._active_secret,)))
-            elif kind == "notice":
-                self._log(str(payload))
-                self._show_info("FolderBridge MCP", str(payload))
-            elif kind == "busy":
-                self._set_busy(bool(payload))
-            elif kind == "update-check":
-                result, automatic = payload  # type: ignore[misc]
-                if isinstance(result, UpdateCheckResult):
-                    self._handle_update_check_result(result, automatic=bool(automatic))
-            elif kind == "managed-service-state":
-                extension_id, service_action, raw_state = payload  # type: ignore[misc]
-                extension_id = str(extension_id)
-                previous = self._managed_service_states.get(extension_id)
-                state = dict(raw_state)
-                if service_action == "probe" and previous is not None:
-                    state = {**previous, **state}
-                self._managed_service_states[extension_id] = state
-                warning = str(state.get("warning") or "")
-                if warning:
-                    self._log(warning)
-                if state.get("started"):
-                    self._log(f"托管服务已启动：{extension_id}")
-                elif state.get("stopped"):
-                    self._log(f"托管服务已停止：{extension_id}")
-                if service_action == "probe" and state.get("probe_passed"):
-                    self._log("LLM Bridge 真实 JSON completion 验证通过（LIVE_PROBE_PASS）。")
-                    self._show_info(
-                        "LLM Bridge 验证",
-                        "LIVE_PROBE_PASS\n\n真实 /v1/chat/completions JSON probe 已通过。",
-                    )
-                status_shape = (
-                    "online",
-                    "owned",
-                    "external",
-                    "install_root",
-                    "auto_start",
-                    "display_state",
-                    "ready",
-                    "active_requests",
-                    "max_parallel",
-                    "api_key",
-                    "installed_version",
-                    "live_version",
-                    "installed_sha256",
-                    "version_match",
-                    "detail",
-                )
-                state_changed = previous is None or any(previous.get(key) != state.get(key) for key in status_shape)
-                if service_action == "status" and not state_changed:
-                    self._update_managed_service_status_label(extension_id)
-                else:
-                    self._refresh_extension_sidebar()
-            elif kind == "managed-service-idle":
-                self._managed_service_busy.discard(str(payload))
-                self._refresh_extension_sidebar()
-            elif kind == "managed-service-probe-idle":
-                self._managed_service_status_pending.discard(str(payload))
-            elif kind == "managed-service-path-required":
-                extension_id = str(payload)
-                self._log("ComfyUI 尚未配置安装目录；自动启动会等待首次选择。请在右侧 Extensions 中选择 Portable 或源码安装根目录。")
-                if not self._sidebar_visible:
-                    self._toggle_extension_sidebar()
-                self.root.after_idle(lambda eid=extension_id: self._prompt_managed_service_path(eid))
-            elif kind == "managed-service-error":
-                extension_id, message = payload  # type: ignore[misc]
-                self._log(f"托管服务 {extension_id}：{message}（Tunnel 不受影响）")
-                self._refresh_extension_sidebar()
-            elif kind == "extension-install-complete":
-                extension_id, name, version, sha256, raw_trust = payload  # type: ignore[misc]
-                self._extension_install_busy = False
-                if hasattr(self, "extension_install_button"):
-                    self.extension_install_button.configure(state="normal")
-                extension_id = str(extension_id)
-                trust = dict(raw_trust)
-                self._managed_service_states.pop(extension_id, None)
-                self._refresh_extension_sidebar()
-                if trust.get("trusted"):
-                    approval = "当前 exact hash 与已有批准一致；原批准仍有效。"
-                elif trust.get("approval_stale"):
-                    approval = "文件已更新，旧批准已失效；请在右侧勾选该 Extension，核对新 exact hash 与权限后重新批准。"
-                else:
-                    approval = "该 Extension 尚未批准；请在右侧勾选并核对 exact hash 与权限后批准。"
-                self._log(f"外源 Extension ZIP 已安装/更新：{name} {version} · SHA-256 {sha256}")
+                if pending and not self._closing:
+                    self._append_log_text("".join(pending))
+            finally:
+                if not self._closing:
+                    backlogged = not self.events.empty() or not self._log_events.empty()
+                    self.root.after(10 if backlogged else 120, self._drain_events)
+
+    def _handle_event(self, kind: str, payload: object) -> None:
+        if kind == "process-poll-result":
+            self._handle_process_poll_result(payload)
+        elif kind == "log-overflow":
+            self._log("日志过多，已丢弃部分原始输出；连接与服务控制回执仍保留。")
+        elif kind == "log":
+            self._log(str(payload))
+        elif kind == "configured":
+            self.settings.configured_fingerprint = str(payload)
+            self.store.save(self.settings)
+            self._refresh_status_cards()
+        elif kind == "started":
+            self._last_exit_reported = None
+            self._set_connection_state("unknown", int(payload))
+            self._log(f"Tunnel 已启动（PID {payload}）。进程存活不等于端到端健康；正在等待结构化健康证据。")
+        elif kind == "stopped":
+            self._active_secret = ""
+            self.api_key_var.set("")
+            self._set_connection_state("stopped")
+            self._log(f"连接已停止（退出码 {payload}）。")
+        elif kind == "error":
+            self._set_connection_state("error")
+            self._show_error(redact_text(str(payload), (self._active_secret,)))
+        elif kind == "notice":
+            self._log(str(payload))
+            self._show_info("FolderBridge MCP", str(payload))
+        elif kind == "busy":
+            self._set_busy(bool(payload))
+        elif kind == "update-check":
+            result, automatic = payload  # type: ignore[misc]
+            if isinstance(result, UpdateCheckResult):
+                self._handle_update_check_result(result, automatic=bool(automatic))
+        elif kind == "managed-service-state":
+            extension_id, service_action, raw_state = payload  # type: ignore[misc]
+            extension_id = str(extension_id)
+            previous = self._managed_service_states.get(extension_id)
+            state = dict(raw_state)
+            if service_action == "probe" and previous is not None:
+                state = {**previous, **state}
+            self._managed_service_states[extension_id] = state
+            warning = str(state.get("warning") or "")
+            if warning:
+                self._log(warning)
+            if state.get("started"):
+                self._log(f"托管服务已启动：{extension_id}")
+            elif state.get("stopped"):
+                self._log(f"托管服务已停止：{extension_id}")
+            if service_action == "probe" and state.get("probe_passed"):
+                self._log("LLM Bridge 真实 JSON completion 验证通过（LIVE_PROBE_PASS）。")
                 self._show_info(
-                    "Extension 安装完成",
-                    f"{name} {version}\nID: {extension_id}\nSHA-256: {sha256}\n\n{approval}\n\n安装动作不会自动批准新代码，也不会按端口终止外部进程。",
+                    "LLM Bridge 验证",
+                    "LIVE_PROBE_PASS\n\n真实 /v1/chat/completions JSON probe 已通过。",
                 )
-            elif kind == "extension-install-error":
-                self._extension_install_busy = False
-                if hasattr(self, "extension_install_button"):
-                    self.extension_install_button.configure(state="normal")
-                self._show_error(f"Extension ZIP 安装/更新失败：{payload}")
-            elif kind == "extension-refresh":
+            status_shape = (
+                "online",
+                "owned",
+                "external",
+                "install_root",
+                "auto_start",
+                "display_state",
+                "ready",
+                "active_requests",
+                "max_parallel",
+                "api_key",
+                "installed_version",
+                "live_version",
+                "installed_sha256",
+                "version_match",
+                "detail",
+            )
+            state_changed = previous is None or any(previous.get(key) != state.get(key) for key in status_shape)
+            if service_action == "status" and not state_changed:
+                self._update_managed_service_status_label(extension_id)
+            else:
                 self._refresh_extension_sidebar()
-            elif kind == "shutdown-error":
-                self._shutdown_in_progress = False
-                self.exit_button.configure(state="normal")
-                if not self.supervisor.desired_running():
-                    self.start_button.configure(state="normal")
-                self._show_error(str(payload))
-            elif kind == "shutdown-complete":
-                self._finish_shutdown()
-                return
-        self.root.after(120, self._drain_events)
+        elif kind == "managed-service-idle":
+            self._managed_service_busy.discard(str(payload))
+            self._refresh_extension_sidebar()
+        elif kind == "managed-service-probe-idle":
+            self._managed_service_status_pending.discard(str(payload))
+        elif kind == "managed-service-path-required":
+            extension_id = str(payload)
+            self._log("ComfyUI 尚未配置安装目录；自动启动会等待首次选择。请在“扩展与 Skills”页选择 Portable 或源码安装根目录。")
+            if not self._sidebar_visible:
+                self._toggle_extension_sidebar()
+            self.root.after_idle(lambda eid=extension_id: self._prompt_managed_service_path(eid))
+        elif kind == "managed-service-error":
+            extension_id, message = payload  # type: ignore[misc]
+            self._log(f"托管服务 {extension_id}：{message}（Tunnel 不受影响）")
+            self._refresh_extension_sidebar()
+        elif kind == "extension-install-complete":
+            extension_id, name, version, sha256, raw_trust = payload  # type: ignore[misc]
+            self._extension_install_busy = False
+            if hasattr(self, "extension_install_button"):
+                self.extension_install_button.configure(state="normal")
+            extension_id = str(extension_id)
+            trust = dict(raw_trust)
+            self._managed_service_states.pop(extension_id, None)
+            self._request_sidebar_catalog(invalidate=True)
+            if trust.get("trusted"):
+                approval = "当前 exact hash 与已有批准一致；原批准仍有效。"
+            elif trust.get("approval_stale"):
+                approval = "文件已更新，旧批准已失效；请在扩展页勾选该 Extension，核对新 exact hash 与权限后重新批准。"
+            else:
+                approval = "该 Extension 尚未批准；请在扩展页勾选并核对 exact hash 与权限后批准。"
+            self._log(f"外源 Extension ZIP 已安装/更新：{name} {version} · SHA-256 {sha256}")
+            self._show_info(
+                "Extension 安装完成",
+                f"{name} {version}\nID: {extension_id}\nSHA-256: {sha256}\n\n{approval}\n\n安装动作不会自动批准新代码，也不会按端口终止外部进程。",
+            )
+        elif kind == "extension-install-error":
+            self._extension_install_busy = False
+            if hasattr(self, "extension_install_button"):
+                self.extension_install_button.configure(state="normal")
+            self._show_error(f"Extension ZIP 安装/更新失败：{payload}")
+        elif kind == "extension-refresh":
+            self._request_sidebar_catalog(invalidate=True)
+        elif kind == "shutdown-error":
+            self._shutdown_in_progress = False
+            self.exit_button.configure(state="normal")
+            if not self.supervisor.desired_running():
+                self.start_button.configure(state="normal")
+            self._show_error(str(payload))
+        elif kind == "shutdown-complete":
+            self._finish_shutdown()
+            return
 
     def _poll_process(self) -> None:
         if self._closing:
             return
-        recovery = self.supervisor.reconcile()
+        if (
+            not self._process_poll_inflight
+            and not self._busy
+            and not self._shutdown_in_progress
+            and self.supervisor.desired_running()
+        ):
+            self._process_poll_inflight = True
+            epoch = self._process_poll_epoch
+
+            def work() -> None:
+                result: dict[str, object] = {"epoch": epoch}
+                try:
+                    result["generation_id"] = self.supervisor.current_generation_id()
+                    # Reconciliation may write flight records. Health discovery
+                    # scans JSONL files; neither belongs on the Tk event loop.
+                    recovery = self.supervisor.reconcile()
+                    generation = self.supervisor.current_generation_id()
+                    result["generation_id"] = generation
+                    health = None
+                    if recovery is None and self.supervisor.desired_running():
+                        health = self.supervisor.health_snapshot()
+                    if recovery is not None and recovery.get("state") == "scheduled":
+                        self.flight_recorder.record(
+                            "tunnel.unexpected_exit", severity="error",
+                            exit_code=recovery.get("exit_code"), pid=recovery.get("previous_pid"),
+                        )
+                    result.update(
+                        generation_id=generation, recovery=recovery, health=health,
+                        stale=generation != self.supervisor.current_generation_id(),
+                    )
+                except Exception as exc:
+                    result["error"] = type(exc).__name__
+                self._queue_event("process-poll-result", result)
+
+            try:
+                threading.Thread(target=work, name="folderbridge-process-poll", daemon=True).start()
+            except RuntimeError:
+                self._process_poll_inflight = False
+                self._set_connection_state("unknown", self._connection_pid)
+                if not self._process_poll_error_reported:
+                    self._process_poll_error_reported = True
+                    self._log("后台连接状态检查暂不可用；健康显示已退回未知，稍后继续检查。")
+        self.root.after(500, self._poll_process)
+
+    def _handle_process_poll_result(self, payload: object) -> None:
+        self._process_poll_inflight = False
+        if (
+            not isinstance(payload, dict)
+            or self._closing
+            or self._shutdown_in_progress
+            or payload.get("epoch") != self._process_poll_epoch
+        ):
+            return
+        if payload.get("stale") or payload.get("generation_id") != self.supervisor.current_generation_id():
+            return
+        if payload.get("error"):
+            if self.supervisor.desired_running() and self.supervisor.running():
+                self._set_connection_state("unknown", self._connection_pid)
+            else:
+                self._set_connection_state("error")
+            if not self._process_poll_error_reported:
+                self._process_poll_error_reported = True
+                self._log("后台连接状态检查失败；暂不显示为健康，稍后继续检查。")
+            return
+        self._process_poll_error_reported = False
+        # The core still owns nonce/successful-call proof. The GUI only accepts
+        # that snapshot for the same generation and unchanged user intent.
+        recovery = payload.get("recovery")
         if recovery is not None:
             state = str(recovery.get("state") or "")
             if state == "scheduled":
@@ -3261,12 +3503,6 @@ class FolderBridgeLauncher:
                 attempt = recovery.get("attempt")
                 delay = recovery.get("delay_seconds")
                 self._last_exit_reported = int(code) if isinstance(code, int) else 0
-                self.flight_recorder.record(
-                    "tunnel.unexpected_exit",
-                    severity="error",
-                    exit_code=code,
-                    pid=previous_pid,
-                )
                 self._set_connection_state("recovering")
                 self._log(
                     f"Tunnel 进程已退出（退出码 {code}）；将在 {delay} 秒后自动恢复"
@@ -3311,18 +3547,23 @@ class FolderBridgeLauncher:
                 self.api_key_var.set("")
                 self._set_connection_state("error")
                 self._log(f"Tunnel 连续自动恢复已耗尽（最后退出码 {code}）。请运行诊断后手动重连。")
-        if recovery is None and self.supervisor.desired_running():
-            health = self.supervisor.health_snapshot()
+        if recovery is None and self.supervisor.desired_running() and self.supervisor.running():
+            health = payload.get("health")
+            if health is None:
+                return
             health_state = {
                 "healthy": "running",
                 "ready_not_exercised": "ready_not_exercised",
                 "degraded": "degraded",
                 "unknown": "unknown",
-            }.get(health.summary, "unknown")
+            }.get(getattr(health, "summary", "unknown"), "unknown")
             self._set_connection_state(health_state, self._connection_pid)
-        self.root.after(500, self._poll_process)
 
     def _set_connection_state(self, state: str, pid: int | None = None) -> None:
+        render_key = (state, pid, self._language, self._busy)
+        if self._connection_render_key == render_key:
+            return
+        self._connection_render_key = render_key
         self._connection_state = state
         self._connection_pid = pid
         colors = {
@@ -3417,13 +3658,26 @@ class FolderBridgeLauncher:
         timestamp = time.strftime("%H:%M:%S")
         lines = clean.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         rendered = "\n".join(f"[{timestamp}] {line}" for line in lines) + "\n"
+        if self._log_batch is not None:
+            self._log_batch.append(rendered)
+            self._log_batch_chars += len(rendered)
+            return
+        self._append_log_text(rendered)
+
+    def _append_log_text(self, rendered: str) -> None:
         self.log.configure(state="normal")
-        self.log.insert("end", rendered)
-        current = int(self.log.index("end-1c").split(".")[0])
-        if current > 2_000 or len(self.log.get("1.0", "end-1c")) > MAX_LOG_CHARS:
-            self.log.delete("1.0", "501.0")
-        self.log.see("end")
-        self.log.configure(state="disabled")
+        try:
+            self.log.insert("end", rendered)
+            current = int(self.log.index("end-1c").split(".")[0])
+            if current > 2_000:
+                self.log.delete("1.0", f"{current - 2_000 + 1}.0")
+            current_chars = int((self.log.count("1.0", "end-1c", "chars") or (0,))[0])
+            if current_chars > MAX_LOG_CHARS:
+                # A line-count-only trim can leave a huge last line untouched.
+                self.log.delete("1.0", f"1.0+{current_chars - MAX_LOG_CHARS}c")
+            self.log.see("end")
+        finally:
+            self.log.configure(state="disabled")
 
     def _clear_log(self) -> None:
         self.log.configure(state="normal")
@@ -3450,13 +3704,19 @@ class FolderBridgeLauncher:
     def _shutdown_application(self) -> None:
         if self._closing or self._shutdown_in_progress:
             return
+        self._process_poll_epoch += 1
         try:
             settings = self._settings_from_form()
             self._save_form(settings)
         except (OSError, tk.TclError):
             pass
 
-        loaded_extension_ids = self._loaded_extension_ids()
+        # Also stop services this launcher has touched if a later display scan
+        # finds their plugin disabled, changed, or removed.
+        loaded_extension_ids = tuple(dict.fromkeys((
+            *self._loaded_extension_ids(), *self._managed_service_states,
+            *self._managed_service_busy, *self._managed_service_startup_attempted,
+        )))
         self._shutdown_in_progress = True
         self.exit_button.configure(state="disabled")
         self.start_button.configure(state="disabled")
@@ -3499,6 +3759,7 @@ class FolderBridgeLauncher:
         self._active_secret = ""
         self.api_key_var.set("")
         self._closing = True
+        self._sidebar_catalog.close()
         self.root.destroy()
 
 

@@ -52,6 +52,24 @@ def _post(url: str, payload: dict, session_id: str | None = None, timeout: float
         return exc.code, decoded, dict(exc.headers.items())
 
 
+def _proxy_failure_context(log_file: Path, proc: subprocess.Popen, *, elapsed: float, request_bytes: int) -> str:
+    """Keep bounded failure evidence before the fixture removes its directory."""
+    try:
+        with log_file.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            log_bytes = stream.tell()
+            stream.seek(max(0, log_bytes - 12000))
+            tail = stream.read(12000).decode("utf-8", errors="replace")
+    except OSError as exc:
+        log_bytes = None
+        tail = f"Cannot read proxy log: {type(exc).__name__}: {exc}"
+    return (
+        f"oversize_request_bytes={request_bytes}; elapsed_seconds={elapsed:.3f}; "
+        f"proxy_pid={proc.pid}; proxy_exit={proc.poll()!r}; proxy_log_bytes={log_bytes}\n"
+        f"--- bounded proxy log tail ---\n{tail}"
+    )
+
+
 @unittest.skipUnless(
     ZIP_PATH.is_file(),
     "Requires local signed tunnel-client-v0.0.14 binary, which is not part of the public source tree",
@@ -198,8 +216,24 @@ class OversizedSharedStdioRegressionTests(unittest.TestCase):
                 encoded = json.dumps(oversized, separators=(",", ":")).encode("utf-8")
                 self.assertGreater(len(encoded), MAX_MESSAGE_BYTES)
 
-                status, rejected, _ = _post(url, oversized, session_id, timeout=30.0)
-                self.assertEqual(status, 200, rejected)
+                started = time.monotonic()
+                try:
+                    status, rejected, _ = _post(url, oversized, session_id, timeout=30.0)
+                except Exception as exc:
+                    self.fail(
+                        f"{type(exc).__name__}: {exc}\n" + _proxy_failure_context(
+                            log_file, proc, elapsed=time.monotonic() - started, request_bytes=len(encoded),
+                        )
+                    )
+                failure_context = rejected
+                if status != 200:
+                    failure_context = {
+                        "response": rejected,
+                        "diagnostics": _proxy_failure_context(
+                            log_file, proc, elapsed=time.monotonic() - started, request_bytes=len(encoded),
+                        ),
+                    }
+                self.assertEqual(status, 200, failure_context)
                 self.assertEqual(rejected.get("id"), 710, rejected)
                 self.assertEqual(
                     rejected.get("error", {}).get("message"),

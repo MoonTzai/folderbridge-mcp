@@ -24,16 +24,15 @@ class Gui041RegressionTests(unittest.TestCase):
         self.assertIn("if current_dpi != self._dpi:\n            self._apply_dpi(current_dpi)", self.gui)
         self.assertIn("def _refresh_dpi_metrics", self.gui)
         self.assertIn('self.workspace_tree.column("workspace_id", width=self._px(115))', self.gui)
-        self.assertIn("EXTENSION_SIDEBAR_WIDTH = 380", self.gui)
-        self.assertIn("EXTENSION_SIDEBAR_CONTENT_WIDTH = 345", self.gui)
-        self.assertIn("EXTENSION_SIDEBAR_WRAP_WIDTH = 330", self.gui)
-        self.assertIn('self.extension_sidebar.configure(width=self._px(EXTENSION_SIDEBAR_WIDTH)', self.gui)
-        self.assertIn('self.extension_canvas.configure(width=self._px(EXTENSION_SIDEBAR_CONTENT_WIDTH))', self.gui)
+        self.assertIn("self._apply_responsive_width(self.page_canvas.winfo_width())", self.gui)
+        self.assertIn("self._apply_extension_wrap(self.extension_canvas.winfo_width())", self.gui)
         self.assertIn("self.status_dot.coords", self.gui)
 
-    def test_sidebar_fit_budget_tracks_the_wider_sidebar_constant(self) -> None:
-        self.assertIn("content_width += self._px(EXTENSION_SIDEBAR_WIDTH + 12)", self.gui)
-        self.assertIn("wraplength=self._px(EXTENSION_SIDEBAR_WRAP_WIDTH)", self.gui)
+    def test_extension_page_wraps_to_actual_width_not_a_fixed_sidebar(self) -> None:
+        self.assertIn("def _resize_extension_canvas", self.gui)
+        self.assertIn("self.extension_canvas.itemconfigure(self._extension_window_id, width=width)", self.gui)
+        self.assertIn("self._apply_extension_wrap(width)", self.gui)
+        self.assertNotIn("content_width += self._px(EXTENSION_SIDEBAR_WIDTH + 12)", self.gui)
 
     def test_runtime_dpi_changes_explicitly_resize_existing_fonts(self) -> None:
         self.assertIn("import tkinter.font as tkfont", self.gui)
@@ -57,16 +56,16 @@ class Gui041RegressionTests(unittest.TestCase):
     def test_compact_buttons_are_limited_to_select_all_and_clear(self) -> None:
         self.assertIn('style.configure("Compact.TButton"', self.gui)
         self.assertEqual(self.gui.count('style="Compact.TButton"'), 2)
-        self.assertIn('text="全选",\n            style="Compact.TButton"', self.gui)
-        self.assertIn('text="清空",\n            style="Compact.TButton"', self.gui)
+        self.assertIn('text="全选", style="Compact.TButton"', self.gui)
+        self.assertIn('text="清空", style="Compact.TButton"', self.gui)
         self.assertNotIn('text="应用配置", style="Compact.TButton"', self.gui)
         self.assertNotIn('text="诊断", style="Compact.TButton"', self.gui)
 
-    def test_recent_flight_export_button_is_next_to_official_docs_and_uses_builtin_recorder(self) -> None:
-        actions = self.gui.split("def _build_actions", 1)[1].split("def _set_all_capabilities", 1)[0]
-        self.assertIn('text="官方文档"', actions)
-        self.assertIn('text="导出最近15min飞行日志"', actions)
-        self.assertLess(actions.index('text="官方文档"'), actions.index('text="导出最近15min飞行日志"'))
+    def test_recent_flight_export_button_is_in_log_page_and_uses_builtin_recorder(self) -> None:
+        log_page = self.gui.split("def _build_log", 1)[1].split("def _export_recent_flight_log", 1)[0]
+        connection = self.gui.split("def _build_tunnel_settings", 1)[1].split("def _build_log", 1)[0]
+        self.assertIn('text="官方文档"', connection)
+        self.assertIn('text="导出最近15min飞行日志"', log_page)
         self.assertIn("def _export_recent_flight_log", self.gui)
         self.assertIn("self.flight_recorder.export_recent_jsonl(minutes=15)", self.gui)
         self.assertIn('defaultextension=".jsonl"', self.gui)
@@ -91,7 +90,7 @@ class Gui041RegressionTests(unittest.TestCase):
             self.gui.index('self.managed_services.shutdown(loaded_extension_ids)'),
             self.gui.index('self.supervisor.stop()', self.gui.index('def _shutdown_application')),
         )
-        self.assertIn('elif kind == "shutdown-complete":\n                self._finish_shutdown()', self.gui)
+        self.assertIn('elif kind == "shutdown-complete":\n            self._finish_shutdown()', self.gui)
         self.assertIn("self.root.destroy()", self.gui)
 
     def test_managed_service_controls_distinguish_external_and_owned(self) -> None:
@@ -146,7 +145,7 @@ class Gui041RegressionTests(unittest.TestCase):
 
 
     def test_blocked_tunnel_recovery_preserves_runtime_api_key_in_memory(self) -> None:
-        poll_block = self.gui.split("def _poll_process", 1)[1].split("def _set_connection_state", 1)[0]
+        poll_block = self.gui.split("def _handle_process_poll_result", 1)[1].split("def _set_connection_state", 1)[0]
         blocked = poll_block.split('elif state == "blocked":', 1)[1].split('elif state == "restart_failed":', 1)[0]
         self.assertNotIn('self._active_secret = ""', blocked)
         self.assertNotIn('self.api_key_var.set("")', blocked)

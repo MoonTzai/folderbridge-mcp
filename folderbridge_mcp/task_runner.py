@@ -88,6 +88,7 @@ class _TaskJob:
     finished_at: float | None = None
     result: dict[str, object] | None = None
     cancel_requested: bool = False
+    cancel_worker_started: bool = False
     finish_notified: bool = False
     finish_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
@@ -537,14 +538,53 @@ class TaskJobManager:
             if job.status not in ACTIVE_TASK_JOB_STATUSES:
                 return {"job_id": job.job_id, "status": job.status, "already_finished": True}
             job.cancel_requested = True
-            job.status = "cancelling"
-        terminated = self._terminate(job.process)
+            start_worker = not job.cancel_worker_started
+            if start_worker:
+                job.cancel_worker_started = True
+                job.status = "cancelling"
+        if start_worker:
+            worker = threading.Thread(
+                target=self._cancel_process,
+                args=(job,),
+                name=f"folderbridge-task-cancel-{job.job_id[:8]}",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except Exception as exc:
+                with self._lock:
+                    job.cancel_worker_started = False
+                    if job.status in ACTIVE_TASK_JOB_STATUSES:
+                        job.status = "termination_pending"
+                raise ToolError(
+                    "TASK_CANCEL_START_FAILED",
+                    "Could not start the task cancellation worker; the task remains owned and cancellation may be retried.",
+                    job_id=job.job_id,
+                ) from exc
+        with self._lock:
+            return {
+                "job_id": job.job_id,
+                "status": job.status,
+                "cancel_requested": True,
+                "poll_after_seconds": JOB_STATUS_POLL_HINT_SECONDS,
+            }
+
+    def _cancel_process(self, job: _TaskJob) -> None:
+        """Terminate off the control lane; only the monitor releases the lease.
+
+        Process-tree teardown may block for seconds. Repeated cancel requests
+        acknowledge the same worker instead of starting competing terminators.
+        A failure to prove exit retains the active job and its mutation scope.
+        """
+        try:
+            terminated = self._terminate(job.process)
+        except Exception:
+            terminated = False
         if not terminated:
             with self._lock:
+                job.cancel_worker_started = False
                 if job.status in ACTIVE_TASK_JOB_STATUSES:
                     job.status = "termination_pending"
-            return {"job_id": job.job_id, "status": "termination_pending", "cancel_requested": True}
-        return {"job_id": job.job_id, "status": "cancelling"}
 
     def close(self) -> None:
         with self._lock:

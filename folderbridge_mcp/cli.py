@@ -86,6 +86,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Advertise named task execution; the task config must also be locally approved.",
     )
 
+    host = subparsers.add_parser("host", help="Run one persistent runtime with separate private OpenAI and gateway ingresses (opt-in).")
+    _workspace_arguments(host)
+    host.add_argument("--from-launcher", action="store_true", help="Reuse the launcher's selected workspaces, access mode, tasks and capabilities without modifying its profile.")
+    host.add_argument("--read-only", action="store_true")
+    host.add_argument("--allow-tasks", action="store_true")
+    host.add_argument("--capability", dest="capabilities", action="append", choices=CAPABILITY_NAMES)
+    host.add_argument("--openai-port", type=int, default=0, help="Private loopback port; 0 selects an available port.")
+    host.add_argument("--gateway-port", type=int, default=0, help="Separate private loopback port; never expose it through Funnel.")
+    subparsers.add_parser("attach", help="Relay stdio to the already-running shared host; owns no jobs or workspace locks.")
+
     extensions = subparsers.add_parser("extensions", help="List installed FolderBridge extensions.")
     extensions.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     extensions.add_argument("--self-test", action="store_true", help="Run the bundled extension worker smoke test.")
@@ -181,8 +191,28 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"error: {error['path']}: {error['error']}", file=sys.stderr)
         return 0
     try:
-        if args.command in {"client-config", "serve"}:
-            workspaces = canonical_workspaces(args.workspaces or ["."])
+        if args.command == "attach":
+            from .shared_stdio import SharedStdioRelay
+
+            os.environ.pop("CONTROL_PLANE_API_KEY", None)
+            SharedStdioRelay().serve()
+            return 0
+        if args.command in {"client-config", "serve", "host"}:
+            if args.command == "host" and args.from_launcher:
+                if args.workspaces or args.read_only or args.allow_tasks or args.capabilities:
+                    raise ConfigError("--from-launcher cannot be combined with workspace or permission overrides")
+                from .launcher_backend import LauncherError, LauncherSettingsStore
+
+                settings = LauncherSettingsStore().load()
+                try:
+                    workspaces = settings.validate()
+                except LauncherError as exc:
+                    raise ConfigError(str(exc)) from exc
+                args.read_only = settings.access_mode == "read_only"
+                args.allow_tasks = settings.allow_tasks
+                args.capabilities = list(settings.capabilities)
+            else:
+                workspaces = canonical_workspaces(args.workspaces or ["."])
             if args.command == "client-config":
                 return _client_config(
                     workspaces,
@@ -194,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
             # tunnel-client needs this secret, but the local MCP subprocess does not.
             # Drop it before any tool or approved repository task can run.
             os.environ.pop("CONTROL_PLANE_API_KEY", None)
+            if args.command == "host":
+                return _shared_host(workspaces, args)
             names = ",".join(workspace.name for workspace in workspaces)
             print(
                 f"folderbridge-mcp {__version__}: stdio workspaces={len(workspaces)} ({names}) "
@@ -229,6 +261,48 @@ def main(argv: list[str] | None = None) -> int:
         print(f"folderbridge-mcp: {exc}", file=sys.stderr)
         return 2
     return 2
+
+
+def _shared_host(workspaces: tuple[Path, ...], args: argparse.Namespace) -> int:
+    from .shared_host import SharedRuntimeHost
+    from .shared_host_lease import SharedHostLease, SharedHostLeaseError
+
+    try:
+        # Hold the OS lease before opening listeners or replacing credentials.
+        # Existing legacy stdio runtimes must be stopped during opt-in cutover.
+        with SharedHostLease():
+            runtime = ToolRuntime.from_roots(
+                workspaces, read_only=args.read_only,
+                allow_tasks=args.allow_tasks, capabilities=args.capabilities or [],
+            )
+            try:
+                host = SharedRuntimeHost(runtime, openai_port=args.openai_port, gateway_port=args.gateway_port)
+            except BaseException:
+                runtime.close()
+                raise
+            try:
+                host.start()
+                host.write_credentials()
+                print(
+                    f"folderbridge-mcp {__version__}: shared host ready; "
+                    f"workspaces={len(workspaces)}; loopback-only; "
+                    "OpenAI attach and the authenticated gateway may connect. "
+                    "Stop with Ctrl+C.",
+                    file=sys.stderr, flush=True,
+                )
+                import threading
+                stop = threading.Event()
+                try:
+                    while not stop.wait(1):
+                        pass
+                except KeyboardInterrupt:
+                    pass
+            finally:
+                host.close()
+    except (SharedHostLeaseError, OSError, ValueError) as exc:
+        print(f"folderbridge-mcp: shared host could not start: {exc}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def _init(workspace: Path, *, force: bool, trust: bool) -> int:

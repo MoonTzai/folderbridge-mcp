@@ -1,11 +1,12 @@
 """Final artifact privacy gate for public FolderBridge Windows and plugin ZIPs.
 
-Only release/windows-x64/FolderBridge.exe and release/external-extensions/
-are scanned. Error messages report rule IDs and artifact names, not matched secrets.
+Only windows-x64/FolderBridge.exe and external-extensions/ under the chosen
+release root are scanned (default: release/). Error messages report rule IDs and artifact names, not matched secrets.
 This is a publication check, not a claim that software is a security sandbox.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -57,15 +58,16 @@ def scan_bytes(name: str, data: bytes) -> None:
             raise RuntimeError("Blocked release artifact: " + name + " violates " + rule_id)
 
 
-def inspect() -> dict:
-    exe_path = RELEASE / "windows-x64" / "FolderBridge.exe"
+def inspect(release_root: Path | None = None) -> dict:
+    release_root = RELEASE if release_root is None else Path(release_root).resolve()
+    exe_path = release_root / "windows-x64" / "FolderBridge.exe"
     if not exe_path.is_file():
         raise RuntimeError("Missing Windows EXE candidate")
     binary = exe_path.read_bytes()
     if len(binary) < 1_000_000 or binary[:2] != b"MZ":
         raise RuntimeError("Invalid Windows EXE candidate")
     scan_bytes("FolderBridge.exe", binary)
-    plugin_dir = RELEASE / "external-extensions"
+    plugin_dir = release_root / "external-extensions"
     actual = sorted(plugin_dir.glob("*.zip"))
     expected_names = []
     checked = []
@@ -113,13 +115,16 @@ def inspect() -> dict:
         "checked": checked,
         "notPackaged": ["local-private", "credentials", "profiles", "certificates", "private Judge adapter"],
     }
-    out = RELEASE / "privacy"
+    out = release_root / "privacy"
     out.mkdir(parents=True, exist_ok=True)
     (out / "public-artifact-check.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
 
 
 if __name__ == "__main__":
-    record = inspect()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release-root", type=Path, default=RELEASE)
+    args = parser.parse_args()
+    record = inspect(args.release_root)
     print("PUBLIC_ARTIFACT_PRIVACY_PASS plugins=" + str(record["publicPluginCount"]) +
           " core_sha256=" + record["core"]["sha256"])

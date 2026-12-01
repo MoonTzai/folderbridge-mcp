@@ -1478,13 +1478,27 @@ class ExtensionTests(unittest.TestCase):
         )
         with manager._lock:
             manager._jobs[job.job_id] = job
+        reconciled = threading.Event()
+        original_reconcile = manager._reconcile_pending
+
+        def reconcile_and_signal(pending):
+            result = original_reconcile(pending)
+            if result:
+                reconciled.set()
+            return result
+
         with mock.patch.object(extensions_module, "terminate_owned_process_tree"), mock.patch.object(
             extensions_module, "_close_worker_streams", return_value=""
-        ):
-            manager._monitor(job, mock.Mock(), mock.Mock(), Workspace(self.workspace_root))
+        ), mock.patch.object(manager, "_reconcile_pending", side_effect=reconcile_and_signal):
+            # Simulate an unavailable initial reaper. Status should start a
+            # replacement, without itself waiting for/finalizing the worker.
+            with mock.patch.object(manager, "_ensure_pending_reaper"):
+                manager._monitor(job, mock.Mock(), mock.Mock(), Workspace(self.workspace_root))
             self.assertEqual(job.status, "termination_pending")
             self.assertFalse(finished.is_set())
             process.alive = False
+            manager.status(job.job_id, workspace=Workspace(self.workspace_root))
+            self.assertTrue(reconciled.wait(timeout=1))
             status = manager.status(job.job_id, workspace=Workspace(self.workspace_root))
 
         self.assertEqual(status["status"], "timed_out")

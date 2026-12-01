@@ -1,0 +1,7 @@
+# Optional sidecar environment; do not add this to the dependency-free core.
+fastmcp==4.2.6
+# The transport and web-stack versions exercised by the integration tests.
+mcp==2.3.0
+httpx2==2.16.2
+starlette==1.10.0
+uvicorn==0.55.0
