@@ -174,9 +174,9 @@ class RepositoryHygieneTests(unittest.TestCase):
     def test_windows_release_packages_all_public_external_extensions_and_excludes_judge(self) -> None:
         build = (ROOT / "scripts" / "build_windows.ps1").read_text(encoding="utf-8")
         workflow = (ROOT / ".github" / "workflows" / "release-windows.yml").read_text(encoding="utf-8")
-        allowlist_start = build.index("$publicExternalExtensions = @(")
-        allowlist_end = build.index(")\n$externalReleaseDir", allowlist_start)
-        allowlist = build[allowlist_start:allowlist_end]
+        match = re.search(r"(?ms)^\$publicExternalExtensions\s*=\s*@\(\s*\n(.*?)^\s*\)\s*$", build)
+        self.assertIsNotNone(match, "Public extension allowlist is missing")
+        allowlist = match.group(1)
         expected = {
             "blender-toolkit",
             "chatgpt-web-llm-adapter",
@@ -195,11 +195,12 @@ class RepositoryHygieneTests(unittest.TestCase):
             "testonline-host",
             "windows-capture-toolkit",
         }
-        for extension_id in expected:
-            self.assertIn(f'"{extension_id}"', allowlist)
+        self.assertCountEqual(re.findall(r'"([^"\n]+)"', allowlist), expected)
         self.assertNotIn('"debate-judge-adapter"', allowlist)
         self.assertNotIn('"file-ops-toolkit"', allowlist)
-        self.assertIn("release\\external-extensions", build)
+        self.assertIn('$externalReleaseDir = Join-Path $releaseRootPath "external-extensions"', build)
+        self.assertIn("-ReleaseRoot release", workflow)
+        self.assertIn("release/external-extensions", workflow)
         self.assertIn("Compress-Archive", build)
         self.assertIn("$externalReleaseFileAllowlists", build)
         for extension_id in ("chatgpt-web-llm-adapter", "git-publisher", "storyboard-chatgpt-web", "windows-capture-toolkit"):

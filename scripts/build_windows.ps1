@@ -124,6 +124,11 @@ try {
     $externalReleaseDir = Join-Path $releaseRootPath "external-extensions"
     Write-Host "Artifact root: $releaseRootPath"
 
+    # Reuse the existing release-contract tests in local packaging as well as CI.
+    foreach ($pattern in @("test_version.py", "test_i18n.py", "test_repository_hygiene.py")) {
+        & $Python -m unittest discover -s tests -p $pattern -v
+        if ($LASTEXITCODE -ne 0) { throw "Release contract checks failed: $pattern" }
+    }
     Write-Host "Launcher layout, localization and responsiveness regression checks..."
     & $Python -m unittest discover -s tests -p "test_gui_*.py" -v
     if ($LASTEXITCODE -ne 0) { throw "Launcher regression tests failed: $LASTEXITCODE" }

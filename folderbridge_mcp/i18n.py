@@ -21,6 +21,12 @@ _EXACT_ONLY_KEYS = {
 # intentionally centralized so UI additions cannot silently become half-localized.
 EN_TRANSLATIONS: dict[str, str] = {
     # Main window and common controls.
+    "Extension 当前文件尚未批准或已停用；请重新扫描并核对 exact hash。": "The current Extension files are not approved or the Extension is disabled; rescan and check the exact hash.",
+    "后台连接状态检查失败；暂不显示为健康，稍后继续检查。": "Background connection check failed; health is not confirmed. Checking will continue.",
+    "Extensions / Skills 后台扫描失败：": "Background Extensions / Skills scan failed: ",
+    "正在后台扫描 Extensions 与 Skill Packs…": "Scanning Extensions and Skill Packs in the background…",
+    "后台连接状态检查暂不可用；健康显示已退回未知，稍后继续检查。": "Background connection checking is temporarily unavailable; health is now unknown. Checking will continue.",
+    "日志过多，已丢弃部分原始输出；连接与服务控制回执仍保留。": "Log volume is too high; some raw output was dropped. Connection and service control receipts are retained.",
     "FolderBridge MCP · 本地工作区连接器": "FolderBridge MCP · Local Workspace Connector",
     "把一个或多个明确的本地文件夹安全地接到支持 MCP 的 AI 客户端": "Safely connect one or more explicitly selected local folders to an MCP-capable AI client",
     "连接设置向导": "Connection Setup Guide",
